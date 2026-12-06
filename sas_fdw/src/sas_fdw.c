@@ -293,15 +293,17 @@ typedef struct SasCommon
 } SasCommon;
 
 /*
- * File I/O for ReadStat, buffered: the transport reader asks for one row
- * per read, which would otherwise be a system call per row.
+ * File I/O for ReadStat.  Transport files are read through a buffer: their
+ * reader asks for one row per read, which would otherwise be a system call
+ * per row.  SAS data sets are read unbuffered: ReadStat reads whole pages
+ * there, and copying them through a buffer measured slower.
  */
 #define SAS_IO_BUFSIZE	(64 * 1024)
 
 typedef struct SasIo
 {
 	int			fd;
-	char	   *buf;
+	char	   *buf;			/* NULL: unbuffered */
 	size_t		len;			/* valid bytes in buf */
 	size_t		pos;			/* next byte to hand out */
 	off_t		bufstart;		/* file offset of buf[0] */
@@ -337,6 +339,9 @@ sas_io_seek(readstat_off_t offset, readstat_io_flags_t whence, void *io_ctx)
 	off_t		target;
 	off_t		r;
 
+	if (io->buf == NULL)
+		return lseek(io->fd, offset, (whence == READSTAT_SEEK_SET) ? SEEK_SET :
+					 (whence == READSTAT_SEEK_CUR) ? SEEK_CUR : SEEK_END);
 	if (whence == READSTAT_SEEK_END)
 		r = lseek(io->fd, offset, SEEK_END);
 	else
@@ -376,6 +381,8 @@ sas_io_read(void *buf, size_t nbyte, void *io_ctx)
 	char	   *dst = buf;
 	size_t		done = 0;
 
+	if (io->buf == NULL)
+		return sas_io_fill(io->fd, buf, nbyte);
 	while (done < nbyte)
 	{
 		ssize_t		r;
@@ -460,11 +467,11 @@ sas_parse(readstat_parser_t *parser, const char *path, SasCommon *common,
 	readstat_set_read_handler(parser, sas_io_read);
 	readstat_set_update_handler(parser, sas_io_update);
 	/*
-	 * malloc, not palloc: callers run the parse in a context that is reset
-	 * after every row.  PG_FINALLY frees it.
+	 * The buffer is malloc'd, not palloc'd: callers run the parse in a
+	 * context that is reset after every row.  PG_FINALLY frees it.
 	 */
-	io.buf = malloc(SAS_IO_BUFSIZE);
-	if (io.buf == NULL)
+	if (sas_file_kind(path, NULL) == SAS_FILE_XPORT &&
+		(io.buf = malloc(SAS_IO_BUFSIZE)) == NULL)
 	{
 		readstat_parser_free(parser);
 		ereport(ERROR,
