@@ -1,8 +1,12 @@
-# Sample .sas7bdat files: sources and licences
+# sas_fdw test files: sources and licences
 
-Copied unmodified from the open-source projects below, pinned to the commit
-shown, and redistributed under each project's licence (full texts in
-`licenses/`). Each file becomes one PostgreSQL table named after it.
+The files in `sas7bdat/` and the pandas files in `xpt/` are copied
+unmodified from the open-source projects below, pinned to the commit shown,
+and redistributed under each project's licence (full texts in `licenses/`).
+They exercise sas_fdw's edge cases (encodings, compression, date formats,
+missing values, broken files) for `make installcheck`; most hold only a few
+rows. The lab's sample library is generated at boot instead (see
+`01-postgres/scripts/make_library.sh`).
 
 | Project | Licence | Licence text |
 |---|---|---|
@@ -18,7 +22,7 @@ corrupt) and `zero_variables.sas7bdat` (a dataset with no columns, which
 ReadStat rejects). The four `compression_type_*` files need ReadStat `dev`
 (moved-row support, 2026-08-12); the 1.1.8 release in Ubuntu fails on them.
 
-## Files
+## Files: sas7bdat/
 
 | File | Source | Commit | Path | SHA-256 |
 |---|---|---|---|---|
@@ -62,3 +66,21 @@ ReadStat rejects). The four `compression_type_*` files need ReadStat `dev`
 | `test9.sas7bdat` | pandas-dev/pandas | `2bc7fa0b6e96` | `pandas/tests/io/sas/data/test9.sas7bdat` | `7698d8c19171e76ef2d615e2e6b86b800317e785553ef551e5f07d9dd6053784` |
 | `zero_rows.sas7bdat` | pandas-dev/pandas | `2bc7fa0b6e96` | `pandas/tests/io/sas/data/zero_rows.sas7bdat` | `eda97a8a78d8ee9bc89a022b02ae8ef32a7608c4ae3e91a686b21d8c59a0f614` |
 | `zero_variables.sas7bdat` | pandas-dev/pandas | `2bc7fa0b6e96` | `pandas/tests/io/sas/data/zero_variables.sas7bdat` | `6e455e9ab8f75f2418290e0f563ab8395785747060cc0f601d141c10b0f0ac3b` |
+
+## Files: xpt/
+
+| File | Source | Commit | Path | SHA-256 |
+|---|---|---|---|---|
+| `DRXFCD_G.xpt` | pandas-dev/pandas | `2bc7fa0b6e96` | `pandas/tests/io/sas/data/DRXFCD_G.xpt` | `85baa08f9048e6fe37132268239ea00e13d409f4b187a783d821b3c9b7e4ba79` |
+| `SSHSV1_A.xpt` | pandas-dev/pandas | `2bc7fa0b6e96` | `pandas/tests/io/sas/data/SSHSV1_A.xpt` | `93c162e6cc0df62ef5791bf6581fcf0b4c635eee0a18d112c2b5b5f95a6e17c6` |
+| `paxraw_d_short.xpt` | pandas-dev/pandas | `2bc7fa0b6e96` | `pandas/tests/io/sas/data/paxraw_d_short.xpt` | `35d00962342ee5ca6040d0cb3d5f0b2928983fa4f53011e15fac554f3110437e` |
+
+Made for this repository (no upstream source):
+
+- `two_datasets.xpt`: `SSHSV1_A.xpt` followed by `paxraw_d_short.xpt`
+  without its 240-byte library header, i.e. one transport library holding
+  two data sets (IMPORT must skip it). Derived from the pandas files above,
+  same licence.
+- `dates_v8.xpt`: a 4-row transport version 8 file written with
+  `01-postgres/tools/sasconv.c` (long variable names, date, datetime and
+  time formats, a label, missing values).

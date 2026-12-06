@@ -1,0 +1,17 @@
+diff --git a/src/sas/readstat_xport_read.c b/src/sas/readstat_xport_read.c
+index d395961..f4a48e4 100644
+--- a/src/sas/readstat_xport_read.c
++++ b/src/sas/readstat_xport_read.c
+@@ -603,6 +603,12 @@ static readstat_error_t xport_process_row(xport_ctx_t *ctx, const char *row, siz
+         readstat_variable_t *variable = ctx->variables[i];
+         readstat_value_t value = { .type = variable->type };
+ 
++        /* Nobody will see this value: don't convert it */
++        if (!ctx->handle.value || variable->skip || ctx->row_offset) {
++            pos += variable->storage_width;
++            continue;
++        }
++
+         if (variable->type == READSTAT_TYPE_STRING) {
+             string = readstat_realloc(string, 4*variable->storage_width+1);
+             if (string == NULL) {

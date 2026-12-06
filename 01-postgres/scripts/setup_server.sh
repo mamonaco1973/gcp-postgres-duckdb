@@ -6,13 +6,14 @@
 #   1) packages: PostgreSQL 18 + server headers, build tools for ReadStat
 #   2) sas_fdw: ReadStat (pinned dev commit, static) + the extension
 #   3) pg_duckdb: release tarball, checksum-verified
-#   4) /data: the sample files from the repo
-#   5) PostgreSQL configuration (pg_duckdb preloaded)
-#   6) benchmark files: TPC-H lineitem, 6M rows, as Parquet, CSV and SAS
-#   7) lock DuckDB's file access down to /data
-#   8) database: extensions, SAS foreign tables, CSV/Parquet views, native
-#      copy of lineitem; sas_fdw's regression test as a self-check
-#   9) pgweb on port 80 (last: validate.sh waits for it)
+#   4) PostgreSQL configuration (pg_duckdb preloaded)
+#   5) /data: the sample library (TPC-H, CDISC, penguins) as .sas7bdat,
+#      .xpt, CSV and Parquet; the benchmark files (TPC-H lineitem, 6M rows)
+#   6) lock DuckDB's file access down to /data
+#   7) database: extensions, SAS/XPT foreign tables and views, CSV/Parquet
+#      views, native copy of lineitem; sas_fdw's regression test as a
+#      self-check
+#   8) pgweb on port 80 (last: validate.sh waits for it)
 #
 # Expects POSTGRES_PASSWORD in the environment. Re-runnable: builds are
 # skipped when done, the benchmark files are kept, SQL is idempotent.
@@ -29,7 +30,6 @@ READSTAT_DIR=/opt/readstat
 PG_DUCKDB_VERSION=v1.2.2
 PG_DUCKDB_SHA256=$(cat "$SRV/scripts/pg_duckdb.sha256")
 PGWEB_VERSION=v0.17.0
-BENCH_ROWS=6001215                      # TPC-H scale factor 1
 
 : "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
 export DEBIAN_FRONTEND=noninteractive
@@ -64,10 +64,11 @@ apt-get install -y postgresql postgresql-contrib "postgresql-server-dev-$PG_VER"
 # ==============================================================================
 note "building ReadStat and sas_fdw"
 "$REPO/sas_fdw/build_readstat.sh" "$READSTAT_DIR"
+make -C "$REPO/sas_fdw" clean >/dev/null      # relink against a rebuilt ReadStat
 make -C "$REPO/sas_fdw" READSTAT_DIR="$READSTAT_DIR"
 make -C "$REPO/sas_fdw" READSTAT_DIR="$READSTAT_DIR" install
 
-cc -O2 -o /usr/local/bin/lineitem_to_sas "$SRV/bench/lineitem_to_sas.c" \
+cc -O2 -o /usr/local/bin/sasconv "$SRV/tools/sasconv.c" \
   -I"$READSTAT_DIR/include" "$READSTAT_DIR/lib/libreadstat.a" -lz -lm
 
 # ==============================================================================
@@ -90,16 +91,7 @@ install -o root -g root -m 0644 "$WORK/pg_duckdb-pg$PG_VER-linux-x86_64/extensio
 rm -rf "$WORK"
 
 # ==============================================================================
-# 4) /data: the sample files (root-owned, world-readable, never written)
-# ==============================================================================
-note "copying sample data to /data"
-install -d -o root -g root -m 0755 /data /data/sas7bdat /data/csv /data/parquet
-install -o root -g root -m 0644 "$SRV/data/sas7bdat/"*.sas7bdat /data/sas7bdat/
-install -o root -g root -m 0644 "$SRV/data/csv/"*.csv /data/csv/
-install -o root -g root -m 0644 "$SRV/data/parquet/"*.parquet /data/parquet/
-
-# ==============================================================================
-# 5) PostgreSQL configuration
+# 4) PostgreSQL configuration
 # ==============================================================================
 # localhost only: pgweb runs on this VM and there is no 5432 firewall rule.
 # DuckDB inside the server has no HOME, so it needs an extension directory.
@@ -117,36 +109,46 @@ shared_preload_libraries = 'pg_duckdb'
 duckdb.extension_directory = '/var/lib/postgresql/duckdb_extensions'
 duckdb.max_memory = '4GB'
 CONF
-rm -f "$PG_CONF_DIR/lockdown.conf"     # re-runs: open again for step 6
+rm -f "$PG_CONF_DIR/lockdown.conf"     # re-runs: open again for step 5
 pg_restart
 
 # ==============================================================================
-# 6) Benchmark files: TPC-H lineitem SF1 (6,001,215 rows) in three formats
+# 5) /data: the sample library and the benchmark files
 # ==============================================================================
-# Generated here, never committed (the SAS file is ~1 GB). DuckDB's tpch
-# extension makes the data; lineitem_to_sas writes the .sas7bdat from a
-# '|'-separated copy. Kept across re-runs.
+# Both generated here, never committed. DuckDB (through pg_duckdb, created
+# for the occasion in database postgres) writes CSV and Parquet; sasconv
+# writes the SAS files. The library is rebuilt on every run; the benchmark
+# files (TPC-H lineitem SF1, 6,001,215 rows, ~1 GB as SAS) are kept.
 # ------------------------------------------------------------------------------
+install -d -o root -g root -m 0755 /data
+pg -d postgres -c "CREATE EXTENSION IF NOT EXISTS pg_duckdb" >/dev/null
+
+note "building the sample library"
+"$SRV/scripts/make_library.sh"
+
 if [ ! -f /data/bench/lineitem.sas7bdat ]; then
   note "generating benchmark files"
   install -d -o postgres -g postgres -m 0755 /data/bench
-  pg -d postgres -c "CREATE EXTENSION IF NOT EXISTS pg_duckdb" \
-     -c "SELECT duckdb.raw_query(\$\$SET home_directory = '/var/lib/postgresql'\$\$)" \
+  pg -d postgres -c "SELECT duckdb.raw_query(\$\$SET home_directory = '/var/lib/postgresql'\$\$)" \
      -c "SELECT duckdb.raw_query(\$\$INSTALL tpch; LOAD tpch; CALL dbgen(sf = 1);
            COPY lineitem TO '/data/bench/lineitem.parquet' (FORMAT parquet);
            COPY lineitem TO '/data/bench/lineitem.csv' (FORMAT csv, HEADER);
-           COPY lineitem TO '/data/bench/lineitem.psv' (DELIMITER '|', HEADER, QUOTE '')\$\$)" \
+           COPY lineitem TO '/data/bench/lineitem.txt'
+             (DELIMITER chr(31), HEADER, QUOTE '', ESCAPE '');
+           COPY (SELECT column_name, column_type FROM (DESCRIBE lineitem))
+             TO '/data/bench/lineitem.schema' (DELIMITER chr(9), HEADER false, QUOTE '')\$\$)" \
      >/dev/null
-  pg -d postgres -c "DROP EXTENSION pg_duckdb" >/dev/null
-  lineitem_to_sas /data/bench/lineitem.sas7bdat "$BENCH_ROWS" < /data/bench/lineitem.psv
-  rm -f /data/bench/lineitem.psv
+  sasconv write sas7bdat /data/bench/lineitem.txt /data/bench/lineitem.schema \
+    /data/bench/lineitem.sas7bdat "TPC-H lineitem (sas_fdw benchmark)"
+  rm -f /data/bench/lineitem.txt /data/bench/lineitem.schema
   chown -R root:root /data/bench
   chmod 0755 /data/bench
   chmod 0644 /data/bench/*
 fi
+pg -d postgres -c "DROP EXTENSION pg_duckdb" >/dev/null
 
 # ==============================================================================
-# 7) Lock DuckDB's file access down to /data (superusers included)
+# 6) Lock DuckDB's file access down to /data (superusers included)
 # ==============================================================================
 cat > "$PG_CONF_DIR/lockdown.conf" <<'CONF'
 duckdb.enable_external_access = false
@@ -155,7 +157,7 @@ CONF
 pg_restart
 
 # ==============================================================================
-# 8) Database
+# 7) Database
 # ==============================================================================
 note "building database lab"
 pg -v postgres_password="$POSTGRES_PASSWORD" -f "$SRV/sql/01-database.sql"
@@ -171,7 +173,7 @@ if ! pg -d lab -Atc "SELECT to_regclass('bench.lineitem_native')" | grep -q .; t
 fi
 
 # sas_fdw's regression test against this server, as a self-check. It reads
-# the samples from the clone and writes its results into sas_fdw/, so
+# its test files from the clone and writes its results into sas_fdw/, so
 # postgres needs read access to the clone and owns the build directory.
 note "running sas_fdw regression test"
 chmod -R a+rX "$REPO"
@@ -185,7 +187,7 @@ fi
 cat /root/sas_fdw_test.result
 
 # ==============================================================================
-# 9) pgweb (last: validate.sh treats a reachable pgweb as "setup done")
+# 8) pgweb (last: validate.sh treats a reachable pgweb as "setup done")
 # ==============================================================================
 note "installing pgweb $PGWEB_VERSION"
 WORK=$(mktemp -d)

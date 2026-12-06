@@ -109,7 +109,7 @@ def gutter_y(r):
 # id: (x, y, colour key, icon, title, subtitle[, "dashed"])
 NODES.update({
     "dl":       (COL[0], ROW[0], "navy", "file", "GitHub",
-                 "this repo, ReadStat, pg_duckdb, pgweb"),
+                 "repo, ReadStat, pg_duckdb, pgweb, CDISC"),
     "client":   (COL[1], ROW[0], "navy", "globe", "Browser",
                  "from the internet"),
     "secrets":  (COL[2], ROW[0], "store", "key", "Secret Manager",
@@ -123,7 +123,7 @@ NODES.update({
     "duck":     (COL[2], ROW[2], "purple", "layers", "pg_duckdb",
                  "DuckDB 2.0.1 in the server: views"),
     "data":     (COL[1], ROW[3], "store", "file", "/data on the VM disk",
-                 "sas7bdat, csv, parquet, bench (6M rows)"),
+                 "sas7bdat, xpt, csv, parquet, bench"),
 })
 
 dl, cli, sec = _r("dl"), _r("client"), _r("secrets")
@@ -144,12 +144,13 @@ EDGES = {
     "e_duck":   (f"M{srv[2]},{srv[5]} H{duck[0] - 5}", "purple",
                  "views", gutter_x(1), srv[5] - 12, "middle"),
     "e_rs":     (f"M{sas[4]},{sas[3]} V{data[5]} H{data[0] - 5}", "store",
-                 "reads .sas7bdat", sas[4] + 14, gutter_y(2) + 6, "start"),
+                 "reads .sas7bdat, .xpt", sas[4] + 14, gutter_y(2) + 6, "start"),
     "e_rd":     (f"M{duck[4]},{duck[3]} V{data[5]} H{data[2] + 5}", "store",
                  "reads .csv, .parquet", duck[4] - 14, gutter_y(2) + 6, "end"),
 }
 
-ALT = ("A browser reaches duckdb-vm, an Ubuntu 26.04 VM with a public IP, over HTTP on port 80, where pgweb runs. At boot the VM clones this repository and downloads ReadStat, pg_duckdb and pgweb from GitHub. pgweb connects to PostgreSQL 18 on the same VM (localhost, database lab). Two extensions load in PostgreSQL: sas_fdw, a C foreign-data wrapper built on ReadStat, presents each .sas7bdat file as a foreign table; pg_duckdb runs DuckDB inside the server and presents each CSV and Parquet file as a view. Both read the files in /data on the VM disk: the sample files and a 6-million-row TPC-H lineitem table generated at boot in SAS, Parquet and CSV form. The postgres password is in Secret Manager.")
+ALT = ("A browser reaches duckdb-vm, an Ubuntu 26.04 VM with a public IP, over HTTP on port 80, where pgweb runs. At boot the VM clones this repository and downloads ReadStat, pg_duckdb, pgweb and the CDISC pilot clinical data from GitHub. pgweb connects to PostgreSQL 18 on the same VM (localhost, database lab). Two extensions load in PostgreSQL: sas_fdw, a C foreign-data wrapper built on ReadStat, presents each .sas7bdat and .xpt file as a foreign table; pg_duckdb runs DuckDB inside the server and presents each CSV and Parquet file as a view. Both read the files in /data on the VM disk: a sample library built at boot (TPC-H, CDISC clinical data and penguins, each in all four formats) and a 6-million-row TPC-H lineitem table in SAS, Parquet and CSV form. The postgres password is in Secret Manager.")
+
 
 # ------------------------------------------------------------------------------
 # Rendering

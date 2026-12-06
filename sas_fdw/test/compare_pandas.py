@@ -1,11 +1,12 @@
 #!/usr/bin/python3 -I
 """Compare every sas_fdw table with pandas' independent SAS reader.
 
-pandas.read_sas has its own sas7bdat parser (not ReadStat), so agreement is
-evidence the values are right, not just that ReadStat ran.
+pandas.read_sas has its own sas7bdat and xport parsers (not ReadStat), so
+agreement is evidence the values are right, not just that ReadStat ran.
 
-Usage:  compare_pandas.py DATA_DIR [SCHEMA] [DATABASE]
-Runs psql as the current user; prints one line per table and a summary.
+Usage:  compare_pandas.py [SCHEMA] [DATABASE]   (default sas_foreign, lab)
+Each file is found through its foreign server's directory option. Runs
+psql as the current user; prints one line per table and a summary.
 Exit status 1 if any table disagrees.
 
 Dates, timestamps and times are compared as SAS numbers (days or seconds
@@ -16,7 +17,6 @@ which formats each side recognizes as dates.
 import csv
 import io
 import math
-import os
 import subprocess
 import sys
 
@@ -33,9 +33,11 @@ def psql(db, sql):
 
 
 def pg_tables(db, schema):
-    """{table: (filename, [(column, sas_name, type)])} for the schema."""
+    """{table: (path, [(column, sas_name, type)])} for the schema."""
     out = psql(db, f"""COPY (
         SELECT c.relname,
+               (SELECT substr(o, 11) FROM unnest(s.srvoptions) o
+                 WHERE o LIKE 'directory=%') || '/' ||
                (SELECT substr(o, 10) FROM unnest(ft.ftoptions) o
                  WHERE o LIKE 'filename=%'),
                a.attname,
@@ -45,6 +47,7 @@ def pg_tables(db, schema):
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_foreign_table ft ON ft.ftrelid = c.oid
+        JOIN pg_foreign_server s ON s.oid = ft.ftserver
         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
         WHERE n.nspname = '{schema}'
         ORDER BY c.relname, a.attnum) TO STDOUT WITH CSV""")
@@ -106,16 +109,17 @@ def same(pg, pd_val, typ):
 
 
 def main():
-    data_dir = sys.argv[1]
-    schema = sys.argv[2] if len(sys.argv) > 2 else "sas_foreign"
-    db = sys.argv[3] if len(sys.argv) > 3 else "lab"
+    schema = sys.argv[1] if len(sys.argv) > 1 else "sas_foreign"
+    db = sys.argv[2] if len(sys.argv) > 2 else "lab"
     bad = 0
     skipped = 0
     tables = pg_tables(db, schema)
-    for table, (fname, cols) in sorted(tables.items()):
-        path = os.path.join(data_dir, fname)
+    for table, (path, cols) in sorted(tables.items()):
         try:
-            df = pd.read_sas(path, format="sas7bdat", encoding="infer")
+            if path.lower().endswith(".xpt"):
+                df = pd.read_sas(path, format="xport", encoding="utf-8")
+            else:
+                df = pd.read_sas(path, format="sas7bdat", encoding="infer")
         except Exception as e:  # pandas can't read it: nothing to compare
             print(f"SKIP  {table:32} pandas: {str(e)[:60]}")
             skipped += 1

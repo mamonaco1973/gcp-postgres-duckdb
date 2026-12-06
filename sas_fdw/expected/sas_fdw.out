@@ -1,10 +1,11 @@
 -- =============================================================================
--- sas_fdw regression test.  Reads the sample files in
--- ../01-postgres/data/sas7bdat (relative to this extension's source).
+-- sas_fdw regression test.  Reads the sample files in test/data/sas7bdat
+-- and test/data/xpt (relative to this extension's source).
 -- Absolute paths are masked so the expected output is machine independent.
 -- =============================================================================
 \getenv abs_srcdir PG_ABS_SRCDIR
-\set datadir :abs_srcdir '/../01-postgres/data/sas7bdat'
+\set datadir :abs_srcdir '/test/data/sas7bdat'
+\set xptdir :abs_srcdir '/test/data/xpt'
 SET timezone = 'UTC';
 SET datestyle = 'ISO, YMD';
 SET extra_float_digits = 0;
@@ -249,6 +250,86 @@ SELECT plan_rows('SELECT * FROM sas.iris') AS iris_rows,         -- 150 in the f
 (1 row)
 
 -- -----------------------------------------------------------------------------
+-- Transport files (.xpt): version 5 (pandas' NHANES samples) and version 8
+-- (long names, dates); no row count in the header
+-- -----------------------------------------------------------------------------
+CREATE SERVER xpt_files FOREIGN DATA WRAPPER sas_fdw OPTIONS (directory :'xptdir');
+CREATE SCHEMA xpt;
+IMPORT FOREIGN SCHEMA x FROM SERVER xpt_files INTO xpt;   -- two data sets: skipped
+WARNING:  skipping "two_datasets.xpt": it holds 2 data sets, and sas_fdw reads transport files with one
+SELECT foreign_table_name FROM information_schema.foreign_tables
+ WHERE foreign_table_schema = 'xpt' ORDER BY 1;
+ foreign_table_name 
+--------------------
+ dates_v8
+ drxfcd_g
+ paxraw_d_short
+ sshsv1_a
+(4 rows)
+
+\d xpt.dates_v8
+                                                                   Foreign table "xpt.dates_v8"
+          Column           |            Type             | Collation | Nullable | Default |                              FDW options                               
+---------------------------+-----------------------------+-----------+----------+---------+------------------------------------------------------------------------
+ id                        | double precision            |           |          |         | (sas_name 'id')
+ visit_date_of_the_subject | date                        |           |          |         | (sas_name 'visit_date_of_the_subject', sas_format 'DATE9.')
+ collected_at              | timestamp without time zone |           |          |         | (sas_name 'collected_at', sas_format 'DATETIME20.')
+ clock                     | interval                    |           |          |         | (sas_name 'clock', sas_format 'TIME8.')
+ note                      | text                        |           |          |         | (sas_name 'note')
+ score                     | double precision            |           |          |         | (sas_name 'score', sas_format 'BEST12.', sas_label 'Assessment score')
+Server: xpt_files
+FDW options: (filename 'dates_v8.xpt')
+
+SELECT * FROM xpt.dates_v8;
+ id | visit_date_of_the_subject |     collected_at      |  clock   |         note         | score 
+----+---------------------------+-----------------------+----------+----------------------+-------
+  1 | 2024-02-29                | 2024-02-29 13:45:30   | 13:45:30 | leap day             |   1.5
+  2 | 1959-12-31                | 1960-01-01 00:00:00   | 00:00:00 | before the SAS epoch | -0.25
+  3 |                           |                       |          |                      |      
+  4 | 9999-12-31                | 2000-01-01 23:59:59.5 | 23:59:59 | last                 |   0.1
+(4 rows)
+
+SELECT count(*) FROM xpt.drxfcd_g;                       -- parses one variable
+ count 
+-------
+  7618
+(1 row)
+
+SELECT plan_rows('SELECT * FROM xpt.drxfcd_g') AS estimated;  -- from the size
+ estimated 
+-----------
+      7618
+(1 row)
+
+SELECT drxfdcd, drxfcsd FROM xpt.drxfcd_g ORDER BY drxfdcd DESC LIMIT 2;
+ drxfdcd  |                          drxfcsd                           
+----------+------------------------------------------------------------
+ 95342000 | MONAVIE ACAI BLEND BEVERAGE
+ 95341000 | FUZE SLENDERIZE FORTIFIED LOW CALORIE FRUIT JUICE BEVERAGE
+(2 rows)
+
+SELECT * FROM xpt.drxfcd_g OFFSET 7616;                  -- past several batches
+ drxfdcd  |                          drxfcsd                           |                          drxfcld                           
+----------+------------------------------------------------------------+------------------------------------------------------------
+ 95341000 | FUZE SLENDERIZE FORTIFIED LOW CALORIE FRUIT JUICE BEVERAGE | FUZE Slenderize fortified low calorie fruit juice beverage
+ 95342000 | MONAVIE ACAI BLEND BEVERAGE                                | MonaVie acai blend beverage
+(2 rows)
+
+SELECT count(*), sum(seqn), count(ssxhe1) FROM xpt.sshsv1_a;
+ count |   sum   | count 
+-------+---------+-------
+  1426 | 7176561 |  1426
+(1 row)
+
+SELECT seqn, paxstat, paxinten FROM xpt.paxraw_d_short LIMIT 3;
+ seqn  | paxstat | paxinten 
+-------+---------+----------
+ 31128 |       1 |      166
+ 31128 |       1 |       27
+ 31128 |       1 |        0
+(3 rows)
+
+-- -----------------------------------------------------------------------------
 -- Joins and rescans
 -- -----------------------------------------------------------------------------
 SELECT a.species, count(*)
@@ -419,7 +500,7 @@ RESET ROLE;
 DROP OWNED BY sas_fdw_owner, sas_fdw_reader;
 DROP ROLE sas_fdw_owner, sas_fdw_reader;
 DROP EXTENSION sas_fdw CASCADE;
-NOTICE:  drop cascades to 85 other objects
+NOTICE:  drop cascades to 90 other objects
 DETAIL:  drop cascades to server sas_files
 drop cascades to foreign table sas.charset_lat1
 drop cascades to foreign table sas.charset_sjis
@@ -505,3 +586,8 @@ drop cascades to foreign table missing_col
 drop cascades to foreign table blanks_kept
 drop cascades to foreign table no_file
 drop cascades to foreign table broken
+drop cascades to server xpt_files
+drop cascades to foreign table xpt.drxfcd_g
+drop cascades to foreign table xpt.sshsv1_a
+drop cascades to foreign table xpt.dates_v8
+drop cascades to foreign table xpt.paxraw_d_short

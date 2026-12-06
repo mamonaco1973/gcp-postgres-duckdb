@@ -1,10 +1,11 @@
 -- =============================================================================
--- sas_fdw regression test.  Reads the sample files in
--- ../01-postgres/data/sas7bdat (relative to this extension's source).
+-- sas_fdw regression test.  Reads the sample files in test/data/sas7bdat
+-- and test/data/xpt (relative to this extension's source).
 -- Absolute paths are masked so the expected output is machine independent.
 -- =============================================================================
 \getenv abs_srcdir PG_ABS_SRCDIR
-\set datadir :abs_srcdir '/../01-postgres/data/sas7bdat'
+\set datadir :abs_srcdir '/test/data/sas7bdat'
+\set xptdir :abs_srcdir '/test/data/xpt'
 SET timezone = 'UTC';
 SET datestyle = 'ISO, YMD';
 SET extra_float_digits = 0;
@@ -90,6 +91,24 @@ END $$;
 SELECT plan_rows('SELECT * FROM sas.iris') AS iris_rows,         -- 150 in the file
        plan_rows('SELECT * FROM sas.test1') AS test1_rows,       -- 10
        plan_rows('SELECT * FROM sas.zero_rows') AS zero_rows;    -- clamped to 1
+
+-- -----------------------------------------------------------------------------
+-- Transport files (.xpt): version 5 (pandas' NHANES samples) and version 8
+-- (long names, dates); no row count in the header
+-- -----------------------------------------------------------------------------
+CREATE SERVER xpt_files FOREIGN DATA WRAPPER sas_fdw OPTIONS (directory :'xptdir');
+CREATE SCHEMA xpt;
+IMPORT FOREIGN SCHEMA x FROM SERVER xpt_files INTO xpt;   -- two data sets: skipped
+SELECT foreign_table_name FROM information_schema.foreign_tables
+ WHERE foreign_table_schema = 'xpt' ORDER BY 1;
+\d xpt.dates_v8
+SELECT * FROM xpt.dates_v8;
+SELECT count(*) FROM xpt.drxfcd_g;                       -- parses one variable
+SELECT plan_rows('SELECT * FROM xpt.drxfcd_g') AS estimated;  -- from the size
+SELECT drxfdcd, drxfcsd FROM xpt.drxfcd_g ORDER BY drxfdcd DESC LIMIT 2;
+SELECT * FROM xpt.drxfcd_g OFFSET 7616;                  -- past several batches
+SELECT count(*), sum(seqn), count(ssxhe1) FROM xpt.sshsv1_a;
+SELECT seqn, paxstat, paxinten FROM xpt.paxraw_d_short LIMIT 3;
 
 -- -----------------------------------------------------------------------------
 -- Joins and rescans

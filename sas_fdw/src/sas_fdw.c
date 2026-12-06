@@ -1,14 +1,15 @@
 /*-------------------------------------------------------------------------
  *
  * sas_fdw.c
- *		Foreign-data wrapper for SAS data files (.sas7bdat), built on the
- *		ReadStat library.
+ *		Foreign-data wrapper for SAS data files (.sas7bdat) and SAS transport
+ *		files (.xpt, versions 5 and 8), built on the ReadStat library.
  *
  *	  CREATE SERVER s FOREIGN DATA WRAPPER sas_fdw
  *		  OPTIONS (directory '/data/sas7bdat');
  *	  IMPORT FOREIGN SCHEMA any_name FROM SERVER s INTO sas;
  *
- * creates one foreign table per *.sas7bdat file in the directory, named
+ * creates one foreign table per *.sas7bdat and *.xpt file in the directory,
+ * named
  * after the file (lowercased), with column types taken from each SAS
  * variable's format: DATE-family formats become date, DATETIME-family
  * timestamp, TIME-family interval (SAS uses TIME formats for durations past
@@ -39,6 +40,11 @@
  * - Files are opened with OpenTransientFile, so PostgreSQL closes them at
  *	 transaction abort whatever happens.
  * - The planner gets the exact row count from the file header.
+ * - Transport files (.xpt) have no row count in the header (version 5) or
+ *	 one ReadStat doesn't report, so for them count(*) parses the rows (one
+ *	 variable only) and the planner estimates the count from the file size
+ *	 and the row width.  A transport file can hold several data sets;
+ *	 ReadStat reads only the first, so IMPORT skips such files.
  * - Setting the directory or filename options requires superuser or
  *	 pg_read_server_files, as for file_fdw.  Reading a table needs only
  *	 SELECT on it.
@@ -104,8 +110,33 @@ PG_MODULE_MAGIC_EXT(
 #define SAS_TO_PG_DAYS		14610
 #define SAS_TO_PG_SECONDS	(14610.0 * 86400.0)
 
-#define SAS_SUFFIX			".sas7bdat"
-#define SAS_SUFFIX_LEN		9
+/* File kinds, by file name suffix (case-insensitive) */
+typedef enum SasFileKind
+{
+	SAS_FILE_NONE,
+	SAS_FILE_SAS7BDAT,
+	SAS_FILE_XPORT
+} SasFileKind;
+
+static SasFileKind
+sas_file_kind(const char *name, size_t *stemlen)
+{
+	size_t		len = strlen(name);
+
+	if (len > 9 && pg_strcasecmp(name + len - 9, ".sas7bdat") == 0)
+	{
+		if (stemlen)
+			*stemlen = len - 9;
+		return SAS_FILE_SAS7BDAT;
+	}
+	if (len > 4 && pg_strcasecmp(name + len - 4, ".xpt") == 0)
+	{
+		if (stemlen)
+			*stemlen = len - 4;
+		return SAS_FILE_XPORT;
+	}
+	return SAS_FILE_NONE;
+}
 
 /* var_to_col marker: variable kept only so rows are counted (count(*)) */
 #define SAS_COUNT_ONLY		(-2)
@@ -261,9 +292,19 @@ typedef struct SasCommon
 	int			errcode;
 } SasCommon;
 
+/*
+ * File I/O for ReadStat, buffered: the transport reader asks for one row
+ * per read, which would otherwise be a system call per row.
+ */
+#define SAS_IO_BUFSIZE	(64 * 1024)
+
 typedef struct SasIo
 {
 	int			fd;
+	char	   *buf;
+	size_t		len;			/* valid bytes in buf */
+	size_t		pos;			/* next byte to hand out */
+	off_t		bufstart;		/* file offset of buf[0] */
 } SasIo;
 
 static int
@@ -272,6 +313,8 @@ sas_io_open(const char *path, void *io_ctx)
 	SasIo	   *io = (SasIo *) io_ctx;
 
 	io->fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+	io->len = io->pos = 0;
+	io->bufstart = 0;
 	return io->fd;
 }
 
@@ -291,22 +334,89 @@ static readstat_off_t
 sas_io_seek(readstat_off_t offset, readstat_io_flags_t whence, void *io_ctx)
 {
 	SasIo	   *io = (SasIo *) io_ctx;
-	int			w = (whence == READSTAT_SEEK_SET) ? SEEK_SET :
-		(whence == READSTAT_SEEK_CUR) ? SEEK_CUR : SEEK_END;
+	off_t		target;
+	off_t		r;
 
-	return lseek(io->fd, offset, w);
+	if (whence == READSTAT_SEEK_END)
+		r = lseek(io->fd, offset, SEEK_END);
+	else
+	{
+		target = (whence == READSTAT_SEEK_SET) ? offset
+			: io->bufstart + (off_t) io->pos + offset;
+		/* inside the buffer: no system call */
+		if (target >= io->bufstart && target <= io->bufstart + (off_t) io->len)
+		{
+			io->pos = target - io->bufstart;
+			return target;
+		}
+		r = lseek(io->fd, target, SEEK_SET);
+	}
+	if (r < 0)
+		return -1;
+	io->bufstart = r;
+	io->len = io->pos = 0;
+	return r;
+}
+
+static ssize_t
+sas_io_fill(int fd, char *dst, size_t n)
+{
+	ssize_t		r;
+
+	do
+		r = read(fd, dst, n);
+	while (r < 0 && errno == EINTR);
+	return r;
 }
 
 static ssize_t
 sas_io_read(void *buf, size_t nbyte, void *io_ctx)
 {
 	SasIo	   *io = (SasIo *) io_ctx;
-	ssize_t		n;
+	char	   *dst = buf;
+	size_t		done = 0;
 
-	do
-		n = read(io->fd, buf, nbyte);
-	while (n < 0 && errno == EINTR);
-	return n;
+	while (done < nbyte)
+	{
+		ssize_t		r;
+
+		if (io->pos < io->len)
+		{
+			size_t		n = Min(io->len - io->pos, nbyte - done);
+
+			memcpy(dst + done, io->buf + io->pos, n);
+			io->pos += n;
+			done += n;
+			continue;
+		}
+		/* buffer used up: the file position is now at its end */
+		io->bufstart += io->len;
+		io->len = io->pos = 0;
+		if (nbyte - done >= SAS_IO_BUFSIZE)
+		{
+			/* big read (a SAS page): straight into the caller's buffer */
+			r = sas_io_fill(io->fd, dst + done, nbyte - done);
+			if (r > 0)
+			{
+				io->bufstart += r;
+				done += r;
+				continue;
+			}
+		}
+		else
+		{
+			r = sas_io_fill(io->fd, io->buf, SAS_IO_BUFSIZE);
+			if (r > 0)
+			{
+				io->len = r;
+				continue;
+			}
+		}
+		if (r < 0)
+			return done > 0 ? (ssize_t) done : -1;
+		break;					/* end of file */
+	}
+	return done;
 }
 
 /* Called once per page: the place to notice a query cancel. */
@@ -341,7 +451,7 @@ static readstat_error_t
 sas_parse(readstat_parser_t *parser, const char *path, SasCommon *common,
 		  const char *encoding)
 {
-	volatile SasIo io = {-1};
+	volatile SasIo io = {-1, NULL, 0, 0, 0};
 	volatile readstat_error_t rc = READSTAT_OK;
 
 	readstat_set_open_handler(parser, sas_io_open);
@@ -349,6 +459,18 @@ sas_parse(readstat_parser_t *parser, const char *path, SasCommon *common,
 	readstat_set_seek_handler(parser, sas_io_seek);
 	readstat_set_read_handler(parser, sas_io_read);
 	readstat_set_update_handler(parser, sas_io_update);
+	/*
+	 * malloc, not palloc: callers run the parse in a context that is reset
+	 * after every row.  PG_FINALLY frees it.
+	 */
+	io.buf = malloc(SAS_IO_BUFSIZE);
+	if (io.buf == NULL)
+	{
+		readstat_parser_free(parser);
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory")));
+	}
 	readstat_set_io_ctx(parser, (void *) &io);
 	readstat_set_error_handler(parser, sas_rs_error);
 	if (encoding)
@@ -356,13 +478,17 @@ sas_parse(readstat_parser_t *parser, const char *path, SasCommon *common,
 
 	PG_TRY();
 	{
-		rc = readstat_parse_sas7bdat(parser, path, common);
+		if (sas_file_kind(path, NULL) == SAS_FILE_XPORT)
+			rc = readstat_parse_xport(parser, path, common);
+		else
+			rc = readstat_parse_sas7bdat(parser, path, common);
 	}
 	PG_FINALLY();
 	{
 		if (io.fd >= 0)
 			CloseTransientFile(io.fd);
 		readstat_parser_free(parser);
+		free(io.buf);
 	}
 	PG_END_TRY();
 
@@ -407,8 +533,9 @@ typedef struct SasMeta
 	SasCommon	c;
 	bool		want_vars;
 	bool		done;			/* we aborted on purpose: everything read */
-	int64		row_count;
+	int64		row_count;		/* -1: not in the header (.xpt) */
 	int			var_count;
+	int64		row_width;		/* bytes per row (want_vars only) */
 	List	   *vars;			/* SasVarInfo * */
 } SasMeta;
 
@@ -456,6 +583,7 @@ meta_variable_cb(int index, readstat_variable_t *variable,
 	v->kind = sas_kind(readstat_variable_get_type_class(variable) ==
 					   READSTAT_TYPE_CLASS_STRING, v->format);
 	m->vars = lappend(m->vars, v);
+	m->row_width += readstat_variable_get_storage_width(variable);
 
 	if (index == m->var_count - 1)
 	{
@@ -702,6 +830,15 @@ sasGetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	if (sas_read_meta(ps->opts.path, ps->opts.encoding, false, &meta, &err) &&
 		meta.row_count >= 0)
 		ps->ntuples = (double) meta.row_count;	/* exact, from the header */
+	else if (sas_file_kind(ps->opts.path, NULL) == SAS_FILE_XPORT &&
+			 sas_read_meta(ps->opts.path, ps->opts.encoding, true, &meta, &err) &&
+			 meta.row_width > 0)
+	{
+		/* rows follow 80-byte header records, ~2 per variable */
+		double		data = (double) st.st_size - 80.0 * (8 + 2 * meta.var_count);
+
+		ps->ntuples = clamp_row_est(Max(data, 0) / (double) meta.row_width);
+	}
 	else
 		ps->ntuples = clamp_row_est((double) st.st_size / 100.0);
 
@@ -846,8 +983,10 @@ typedef struct SasReader
 	MemoryContext scancxt;		/* lives as long as the reader */
 	MemoryContext rowcxt;		/* reset after every row */
 
-	/* sink: a tuplestore (scan) or a reservoir sample (ANALYZE) */
+	/* sink: a tuplestore (scan), a reservoir sample (ANALYZE), or nothing
+	 * (count_sink: rows are only counted) */
 	Tuplestorestate *ts;
+	bool		count_sink;
 	bool		analyze;
 	HeapTuple  *sample;
 	int			targrows;
@@ -1046,7 +1185,9 @@ reader_check_columns(SasReader *r)
 static void
 reader_emit(SasReader *r)
 {
-	if (!r->analyze)
+	if (r->count_sink)
+		;						/* counted below */
+	else if (!r->analyze)
 		tuplestore_putvalues(r->ts, r->tupdesc, r->values, r->nulls);
 	else
 	{
@@ -1448,7 +1589,8 @@ typedef struct SasScanState
 	int64		next_batch;		/* size of the next batch */
 	bool		eof;			/* whole file parsed */
 
-	/* count(*): no column needed, rows come from the header */
+	/* count(*): no column needed, rows come from the header (or, for
+	 * .xpt, from parsing one variable) */
 	bool		count_only;
 	int64		count_rows;		/* -1 until the header is read */
 } SasScanState;
@@ -1512,7 +1654,18 @@ sasIterateForeignScan(ForeignScanState *node)
 						(errcode(ERRCODE_DATA_CORRUPTED),
 						 errmsg("could not read SAS file \"%s\": %s",
 								r->opts.path, err)));
-			ss->count_rows = Max(meta.row_count, 0);
+			if (meta.row_count >= 0)
+				ss->count_rows = meta.row_count;
+			else
+			{
+				MemoryContext old = MemoryContextSwitchTo(r->scancxt);
+
+				r->count_sink = true;
+				r->rows = 0;
+				reader_run(r, 0, 0);
+				MemoryContextSwitchTo(old);
+				ss->count_rows = r->rows;
+			}
 		}
 		if (ss->read >= ss->count_rows)
 			return slot;
@@ -1651,12 +1804,44 @@ sasAnalyzeForeignTable(Relation relation, AcquireSampleRowsFunc *func,
 }
 
 /* ----------------------------------------------------------------------
- * IMPORT FOREIGN SCHEMA: one table per *.sas7bdat in the directory
+ * IMPORT FOREIGN SCHEMA: one table per *.sas7bdat / *.xpt in the directory
  * ----------------------------------------------------------------------
  * The remote schema name is ignored.  LIMIT TO / EXCEPT name tables, i.e.
  * lowercased file names without the extension.  A file that can't be read
  * is skipped with a WARNING instead of failing the whole import.
  */
+/*
+ * Data sets in a transport file: member header records, which start on an
+ * 80-byte boundary.  (A data row could in theory hold the same 80 bytes at
+ * a record boundary; a false count only makes IMPORT skip the file.)
+ */
+static int
+xport_member_count(const char *path)
+{
+	static const char v5[] = "HEADER RECORD*******MEMBER  HEADER RECORD!!!!!!!";
+	static const char v8[] = "HEADER RECORD*******MEMBV8  HEADER RECORD!!!!!!!";
+	char	   *buf = palloc(80 * 1024);
+	int			count = 0;
+	int			fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+	ssize_t		n;
+
+	if (fd < 0)
+		return 0;
+	while ((n = read(fd, buf, 80 * 1024)) > 0)
+	{
+		CHECK_FOR_INTERRUPTS();
+		for (ssize_t off = 0; off + 80 <= n; off += 80)
+			if (memcmp(buf + off, v5, sizeof(v5) - 1) == 0 ||
+				memcmp(buf + off, v8, sizeof(v8) - 1) == 0)
+				count++;
+		if (n % 80 != 0)
+			break;				/* short read: not on a record boundary */
+	}
+	CloseTransientFile(fd);
+	pfree(buf);
+	return count;
+}
+
 static int
 cmp_cstring(const ListCell *a, const ListCell *b)
 {
@@ -1720,12 +1905,10 @@ sasImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	d = AllocateDir(dir);
 	while ((de = ReadDir(d, dir)) != NULL)
 	{
-		size_t		len = strlen(de->d_name);
 		char	   *path;
 		struct stat st;
 
-		if (de->d_name[0] == '.' || len <= SAS_SUFFIX_LEN ||
-			pg_strcasecmp(de->d_name + len - SAS_SUFFIX_LEN, SAS_SUFFIX) != 0)
+		if (de->d_name[0] == '.' || sas_file_kind(de->d_name, NULL) == SAS_FILE_NONE)
 			continue;
 		path = psprintf("%s/%s", dir, de->d_name);
 		if (stat(path, &st) == 0 && S_ISREG(st.st_mode))
@@ -1737,7 +1920,8 @@ sasImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	foreach(lc, files)
 	{
 		char	   *filename = (char *) lfirst(lc);
-		size_t		stemlen = strlen(filename) - SAS_SUFFIX_LEN;
+		size_t		stemlen;
+		SasFileKind fkind = sas_file_kind(filename, &stemlen);
 		char	   *tablename;
 		char	   *err;
 		SasMeta		meta;
@@ -1772,6 +1956,18 @@ sasImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 			ereport(WARNING,
 					(errmsg("skipping \"%s\": %s", filename, err)));
 			continue;
+		}
+		if (fkind == SAS_FILE_XPORT)
+		{
+			int			members = xport_member_count(psprintf("%s/%s", dir, filename));
+
+			if (members > 1)
+			{
+				ereport(WARNING,
+						(errmsg("skipping \"%s\": it holds %d data sets, and sas_fdw reads transport files with one",
+								filename, members)));
+				continue;
+			}
 		}
 		tables = lappend(tables, tablename);
 

@@ -1,30 +1,41 @@
-# PostgreSQL on GCP: Query SAS, CSV and Parquet Files in Place
+# PostgreSQL on GCP: Query SAS, XPT, CSV and Parquet Files in Place
 
 Point PostgreSQL at a directory of files and query them as tables, without
 loading anything:
 
-- **SAS data files** (`x.sas7bdat`, `y.sas7bdat` → tables `sas.x`, `sas.y`)
-  through **`sas_fdw`**, a C foreign-data wrapper built for this lab on the
-  [ReadStat](https://github.com/WizardMac/ReadStat) library.
+- **SAS data files and SAS transport files** (`x.sas7bdat` → table `sas.x`,
+  `y.xpt` → table `xpt.y`) through **`sas_fdw`**, a C foreign-data wrapper
+  built for this lab on the [ReadStat](https://github.com/WizardMac/ReadStat)
+  library.
 - **CSV and Parquet** through **[pg_duckdb](https://github.com/duckdb/pg_duckdb)**,
   which runs DuckDB inside the PostgreSQL server.
 
 Every query reads the files as they are now. One Ubuntu 26.04 VM runs
 PostgreSQL 18 with both extensions, and **pgweb** gives you a browser client.
 
+The sample library holds three datasets, each in all four formats, so
+`sas.orders`, `xpt.orders`, `csv.orders` and `parquet.orders` are the same
+rows read four ways:
+
+| Dataset | Tables | Rows | Why it's here |
+|---|---|---|---|
+| **TPC-H**, scale factor 0.1 | `region`, `nation`, `customer`, `supplier`, `part`, `partsupp`, `orders`, `lineitem` | 600K in `lineitem` | a relational schema with keys, dates and money: joins across formats make sense |
+| **CDISC pilot ADaM** | `adsl` (subjects), `adae` (adverse events), `advs` (vital signs), `adtte` (time to event) | 32K in `advs` | real SAS-world data: a de-identified clinical trial, with SAS labels and date formats; the `.xpt` files are the published originals |
+| **Palmer penguins** | `penguins` | 344 | small and familiar |
+
 | Piece | Where | Role |
 |---|---|---|
 | **duckdb-vm** | `duckdb-subnet`, public IP | Ubuntu 26.04, `e2-standard-4`, 50 GB, `us-central1-a`; PostgreSQL 18 (localhost only), pgweb 0.17.0 on port 80 |
-| **sas_fdw** | in PostgreSQL | this repo's `sas_fdw/`: `IMPORT FOREIGN SCHEMA` makes one foreign table per `.sas7bdat` file |
+| **sas_fdw** | in PostgreSQL | this repo's `sas_fdw/`: `IMPORT FOREIGN SCHEMA` makes one foreign table per `.sas7bdat` or `.xpt` file |
 | **pg_duckdb 1.2.2** | in PostgreSQL | DuckDB 2.0.1: `read_csv()`, `read_parquet()`; one typed view per file |
-| **/data** | the VM's disk | the sample files from `01-postgres/data/`, plus a 6M-row TPC-H `lineitem` generated at boot as SAS, Parquet and CSV |
+| **/data** | the VM's disk | the sample library, built at boot in `sas7bdat/`, `xpt/`, `csv/` and `parquet/`, plus a 6M-row TPC-H `lineitem` in `bench/` as SAS, Parquet and CSV |
 | **Secret Manager** | global | `duckdb-postgres-credentials`: the `postgres` user and password |
 
 ## Architecture
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
-  <img alt="A browser reaches duckdb-vm, an Ubuntu 26.04 VM with a public IP, over HTTP on port 80, where pgweb runs. At boot the VM clones this repository and downloads ReadStat, pg_duckdb and pgweb from GitHub. pgweb connects to PostgreSQL 18 on the same VM (localhost, database lab). Two extensions load in PostgreSQL: sas_fdw, a C foreign-data wrapper built on ReadStat, presents each .sas7bdat file as a foreign table; pg_duckdb runs DuckDB inside the server and presents each CSV and Parquet file as a view. Both read the files in /data on the VM disk: the sample files and a 6-million-row TPC-H lineitem table generated at boot in SAS, Parquet and CSV form. The postgres password is in Secret Manager." src="architecture-light.svg">
+  <img alt="A browser reaches duckdb-vm, an Ubuntu 26.04 VM with a public IP, over HTTP on port 80, where pgweb runs. At boot the VM clones this repository and downloads ReadStat, pg_duckdb, pgweb and the CDISC pilot clinical data from GitHub. pgweb connects to PostgreSQL 18 on the same VM (localhost, database lab). Two extensions load in PostgreSQL: sas_fdw, a C foreign-data wrapper built on ReadStat, presents each .sas7bdat and .xpt file as a foreign table; pg_duckdb runs DuckDB inside the server and presents each CSV and Parquet file as a view. Both read the files in /data on the VM disk: a sample library built at boot (TPC-H, CDISC clinical data and penguins, each in all four formats) and a 6-million-row TPC-H lineitem table in SAS, Parquet and CSV form. The postgres password is in Secret Manager." src="architecture-light.svg">
 </picture>
 
 Regenerate with `python3 make_diagram.py`.
@@ -34,9 +45,12 @@ Regenerate with `python3 make_diagram.py`.
   PostgreSQL runs on the VM, not Cloud SQL: Cloud SQL can't load custom C
   extensions.
 - **`sas_fdw/`** is the extension: `src/sas_fdw.c`, its regression test
-  (`make installcheck`) and `build_readstat.sh`.
-- **`01-postgres/data/`** holds the sample files and where each came from
-  (`NOTICE.md`, `sas7bdat/NOTICE.md`, licence texts in `licenses/`).
+  (`make installcheck`, edge-case files in `test/data/`) and
+  `build_readstat.sh`.
+- **`01-postgres/scripts/make_library.sh`** builds the sample library at
+  boot; **`01-postgres/tools/sasconv.c`** is the ReadStat-based converter it
+  uses to write `.sas7bdat` and `.xpt` (DuckDB can't). Sources and licences
+  are in `01-postgres/data/NOTICE.md`.
 
 ## Why a C extension for SAS
 
@@ -64,20 +78,30 @@ it. CSV and Parquet stay with pg_duckdb, which handles them well.
 
 ## How it works
 
-### SAS files: sas_fdw
+### SAS and XPT files: sas_fdw
 
 ```
-SELECT ... FROM sas.iris
-  └─ view sas.iris (SELECT * FROM sas_foreign.iris)
-       └─ foreign table sas_foreign.iris (columns typed from the SAS formats)
-            └─ sas_fdw ── ReadStat (C, linked in) ── /data/sas7bdat/iris.sas7bdat
+SELECT ... FROM sas.adsl
+  └─ view sas.adsl (SELECT * FROM sas_foreign.adsl)
+       └─ foreign table sas_foreign.adsl (columns typed from the SAS formats)
+            └─ sas_fdw ── ReadStat (C, linked in) ── /data/sas7bdat/adsl.sas7bdat
+
+SELECT ... FROM xpt.adsl    (the same, from /data/xpt/adsl.xpt via xpt_foreign)
 ```
 
 - **One table per file.** `IMPORT FOREIGN SCHEMA any FROM SERVER sas_files
   INTO sas_foreign` lists the server's `directory` and creates a table per
-  `*.sas7bdat`, named after the file (lowercased). `LIMIT TO (x, y)` and
-  `EXCEPT` work on those names. A file that can't be read is skipped with a
-  warning; the rest are imported.
+  `*.sas7bdat` and `*.xpt`, named after the file (lowercased). `LIMIT TO
+  (x, y)` and `EXCEPT` work on those names. A file that can't be read is
+  skipped with a warning; the rest are imported. The lab has one server per
+  directory: `sas_files` (`/data/sas7bdat`) into `sas_foreign`, `xpt_files`
+  (`/data/xpt`) into `xpt_foreign`.
+- **Transport files (`.xpt`)**, versions 5 and 8, are the format the FDA
+  and CDC publish data in. Their header has no row count, so `count(*)`
+  parses one column and the planner estimates rows from the file size. A
+  transport file can hold several data sets; sas_fdw reads files with one
+  and IMPORT skips the others with a warning. Numbers are IBM floating
+  point (up to about 7e75), which ReadStat converts.
 - **Types from the formats.** SAS has only numbers and strings; a number is
   a date only by its display format. `DATE`-family formats (`DATE9.`,
   `MMDDYY10.`, `E8601DA.`, …) become `date`, `DATETIME`-family `timestamp`,
@@ -93,8 +117,8 @@ SELECT ... FROM sas.iris
 - **Reading.** A scan parses only the columns the query uses, in batches
   that grow 4× (1,024 rows, then 4,096, …) into a tuplestore, so
   `LIMIT 100` (what pgweb's table view runs) parses about a thousand rows,
-  not the whole file. `count(*)` reads the row count from the file header.
-  The planner gets the exact row count too. `ANALYZE` works.
+  not the whole file. `count(*)` reads the row count from the `.sas7bdat`
+  header. The planner gets the exact row count too. `ANALYZE` works.
 - **Safety.** ReadStat's callbacks never throw PostgreSQL errors: an error
   is recorded and raised after ReadStat has cleaned up. Query cancel is
   checked once per page and once per row. Setting `directory` or `filename`
@@ -124,13 +148,16 @@ false`, `duckdb.allowed_directories = '/data/'`), for superusers too.
    2. builds ReadStat (pinned commit) and `sas_fdw`;
    3. installs pg_duckdb 1.2.2 from its release tarball, after checking its
       SHA-256 (there's no Ubuntu 26.04 package);
-   4. copies the sample files to `/data`, root-owned and read-only;
+   4. builds the sample library (`make_library.sh`): DuckDB generates
+      TPC-H and loads penguins; the CDISC `.xpt` files are downloaded from a
+      pinned commit and checksum-verified; DuckDB writes every table as CSV
+      and Parquet, and `sasconv` writes `.sas7bdat` and `.xpt`. All of it
+      lands in `/data`, root-owned and read-only;
    5. generates TPC-H `lineitem` at scale factor 1 (6,001,215 rows) with
-      DuckDB, writes it to `/data/bench` as Parquet and CSV, and as SAS with
-      `01-postgres/bench/lineitem_to_sas.c`;
-   6. creates database `lab`: both extensions, the SAS foreign tables (in
-      `sas_foreign`, each with a view in `sas` for pgweb), the CSV/Parquet
-      views, and `bench.lineitem_native`, a real copy of
+      DuckDB and writes it to `/data/bench` as Parquet, CSV and SAS;
+   6. creates database `lab`: both extensions, the SAS and XPT foreign
+      tables (in `sas_foreign` and `xpt_foreign`, each with a view in `sas`
+      or `xpt` for pgweb), the CSV/Parquet views, and `bench.lineitem_native`, a real copy of
       `lineitem` for comparison;
    7. runs `sas_fdw`'s regression test against the server (result in
       `/root/sas_fdw_test.result`);
@@ -200,42 +227,65 @@ NOTE: VM SSH:            gcloud compute ssh duckdb-vm --zone us-central1-a
 ## Try it
 
 Open the pgweb URL, sign in with the values above, and browse the `sas`,
-`csv`, `parquet` and `bench` schemas, or run these from the **Query** tab
-(all in `01-postgres/sql/queries.sql`):
+`xpt`, `csv`, `parquet` and `bench` schemas, or run these from the
+**Query** tab (all in `01-postgres/sql/queries.sql`):
 
-1. **A SAS file as a table.**
+1. **The same table in four formats.** `sas.orders` reads a `.sas7bdat`,
+   `xpt.orders` a transport file, the others CSV and Parquet through
+   DuckDB. The answers are identical.
 
    ```sql
-   SELECT species, count(*), round(avg(sepal_length)::numeric, 2) AS avg_sepal_length
-   FROM sas.iris
-   GROUP BY species
-   ORDER BY species;
+   SELECT 'sas' AS format, count(*), round(sum(o_totalprice)::numeric, 2) AS total FROM sas.orders
+   UNION ALL SELECT 'xpt', count(*), round(sum(o_totalprice)::numeric, 2) FROM xpt.orders
+   UNION ALL SELECT 'csv', count(*), round(sum(o_totalprice)::numeric, 2) FROM csv.orders
+   UNION ALL SELECT 'parquet', count(*), round(sum(o_totalprice)::numeric, 2) FROM parquet.orders;
    ```
 
-2. **SAS dates and durations arrive typed** (`\d sas_foreign.dates_null` in psql
-   shows each column's SAS name and format as column options).
+2. **One join across all four formats** (TPC-H Q5, revenue by nation).
 
    ```sql
-   SELECT * FROM sas.dates_null;
-   SELECT pg_typeof(time), min(time), max(time) FROM sas.date_format_time GROUP BY 1;
+   SELECT n.n_name, round(sum(l.l_extendedprice * (1 - l.l_discount))) AS revenue
+   FROM parquet.lineitem l
+   JOIN sas.orders o   ON o.o_orderkey = l.l_orderkey
+   JOIN xpt.customer c ON c.c_custkey = o.o_custkey
+   JOIN csv.nation n   ON n.n_nationkey = c.c_nationkey
+   JOIN csv.region r   ON r.r_regionkey = n.n_regionkey
+   WHERE r.r_name = 'ASIA'
+     AND o.o_orderdate >= date '1994-01-01' AND o.o_orderdate < date '1995-01-01'
+   GROUP BY 1
+   ORDER BY 2 DESC;
    ```
 
-3. **CSV and Parquet.**
+3. **Clinical trial data**, straight from the published `.xpt` files. SAS
+   dates arrive as `date`.
 
    ```sql
-   SELECT species, island, count(*), round(avg(body_mass_g)) AS avg_mass_g
-   FROM csv.penguins
-   GROUP BY 1, 2
-   ORDER BY 1, 2;
+   SELECT trt01a AS arm, count(*) AS subjects, round(avg(age)::numeric, 1) AS avg_age,
+          min(trtsdt) AS first_dose, max(trtedt) AS last_dose
+   FROM xpt.adsl
+   GROUP BY 1
+   ORDER BY 1;
+
+   SELECT aedecod AS event,
+          count(DISTINCT usubjid) FILTER (WHERE trta = 'Placebo') AS placebo,
+          count(DISTINCT usubjid) FILTER (WHERE trta <> 'Placebo') AS xanomeline
+   FROM sas.adae
+   GROUP BY 1
+   ORDER BY 3 DESC
+   LIMIT 5;
    ```
 
-4. **SAS and CSV in one query.**
+4. **SAS labels travel with the columns.** `IMPORT FOREIGN SCHEMA` keeps
+   each variable's SAS name, format and label as column options
+   (`\d xpt_foreign.adsl` in psql shows them too).
 
    ```sql
-   SELECT 'iris (SAS)' AS source, species, count(*) FROM sas.iris GROUP BY 2
-   UNION ALL
-   SELECT 'penguins (CSV)', species, count(*) FROM csv.penguins GROUP BY 2
-   ORDER BY 1, 2;
+   SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS type,
+          (SELECT substr(o, 11) FROM unnest(a.attfdwoptions) o
+            WHERE o LIKE 'sas_label=%') AS sas_label
+   FROM pg_attribute a
+   WHERE a.attrelid = 'xpt_foreign.adsl'::regclass AND a.attnum > 0
+   ORDER BY a.attnum;
    ```
 
 5. **The same 6 million rows four ways.** Run it on `bench.lineitem_sas`,
@@ -250,16 +300,18 @@ Open the pgweb URL, sign in with the values above, and browse the `sas`,
    ORDER BY 1, 2;
    ```
 
-6. **Add your own SAS file.** Copy it to `/data/sas7bdat` on the VM
-   (`gcloud compute scp`, then `sudo install -m 0644 ...`), then in pgweb:
+6. **Add your own file.** Copy a `.sas7bdat` to `/data/sas7bdat` (or an
+   `.xpt` to `/data/xpt`) on the VM (`gcloud compute scp`, then `sudo
+   install -m 0644 ...`), then in pgweb:
 
    ```sql
    IMPORT FOREIGN SCHEMA sas LIMIT TO (my_file) FROM SERVER sas_files INTO sas_foreign;
    CREATE VIEW sas.my_file AS SELECT * FROM sas_foreign.my_file;
    ```
 
+   For an `.xpt`, use server `xpt_files` and schemas `xpt_foreign` and `xpt`.
    The view is only for pgweb's sidebar, which lists views but not foreign
-   tables; `sas_foreign.my_file` can be queried directly too.
+   tables; the foreign table can be queried directly too.
 
 ## Benchmark
 
@@ -294,19 +346,21 @@ on the 6,001,215-row `lineitem` in each form. Median of 3 runs, ms, on
   OS user with PostgreSQL's own `COPY ... TO`, which DuckDB's `/data`
   lock-down doesn't cover. So there's no safe read-only login for the CSV
   and Parquet views.
-- **New files need an import.** A new `.sas7bdat` needs `IMPORT FOREIGN
-  SCHEMA ... LIMIT TO (name)`; a new CSV or Parquet file needs
+- **New files need an import.** A new `.sas7bdat` or `.xpt` needs `IMPORT
+  FOREIGN SCHEMA ... LIMIT TO (name)`; a new CSV or Parquet file needs
   `make_views.sh view SCHEMA NAME FILE`. Changed contents need nothing.
-- **`sas_fdw` is read-only** and reads `.sas7bdat` only (not `.xpt`, not
-  SAS catalogs for value labels). Its sample-file results match pandas'
-  independent SAS reader for every file pandas can read (34 of 38).
-- **Floating point.** SAS stores datetimes as seconds in a double; the
-  sample `9999-12-29 23:59:59.999` comes out as `...59.998993` because the
-  double can't hold `.999` at that size.
-- **Two sample files are broken on purpose** (`corrupt.sas7bdat`,
-  `zero_variables.sas7bdat`) and are skipped at import with a warning. One
-  Parquet sample from the Apache test set uses an encoding DuckDB can't
-  read and was left out.
+- **`sas_fdw` is read-only** and doesn't read SAS catalogs (value labels)
+  or transport files holding more than one data set. Its results on the
+  test files match pandas' independent SAS and XPT readers for every file
+  pandas can read.
+- **SAS has two types.** Every SAS number is a double, so integer and
+  decimal columns (`o_orderkey`, `o_totalprice`) are `double precision` in
+  `sas` and `xpt` but `bigint` and `numeric(15,2)` in `csv` and `parquet`.
+  SAS also trims trailing blanks from strings.
+- **Floating point.** SAS stores datetimes as seconds in a double, so
+  fractional seconds far from 1960 lose precision (a test file's
+  `9999-12-29 23:59:59.999` reads as `...59.998993`). Transport files use
+  IBM floating point, which can't hold numbers above about 7e75.
 
 ## Troubleshooting
 
@@ -334,6 +388,7 @@ on the 6,001,215-row `lineitem` in each form. Median of 3 runs, ms, on
   script metadata, and the VM runs as the same service account as Terraform
   with the `cloud-platform` scope. Restrict the firewall rules and use a
   narrower VM service account for anything more.
-- Sample data: SAS files from pandas, ReadStat, haven, pyreadstat and parso;
-  CSV from Palmer Penguins; Parquet from Apache parquet-testing and DuckDB.
-  All are redistributed under their licences; see the `NOTICE.md` files.
+- Sample data: TPC-H generated by DuckDB; CDISC pilot ADaM data from
+  phuse-org/phuse-scripts (MIT); Palmer penguins (CC0). `sas_fdw`'s test
+  files come from pandas, ReadStat, haven, pyreadstat and parso. See
+  `01-postgres/data/NOTICE.md` and `sas_fdw/test/data/NOTICE.md`.
