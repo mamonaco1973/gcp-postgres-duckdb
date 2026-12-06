@@ -262,12 +262,17 @@ Open the pgweb URL, sign in with the values above, and browse the `sas`,
 on the 6,001,215-row `lineitem` in each form. Median of 3 runs, ms, on
 `duckdb-vm` (`e2-standard-4`):
 
-BENCHMARK_TABLE
+| Query | sas_fdw (SAS) | pg_duckdb (Parquet) | pg_duckdb (CSV) | native table |
+|---|---:|---:|---:|---:|
+| `count(*)` | 406 | 78 | 2,297 | 326 |
+| aggregate (TPC-H Q1 style) | 7,097 | 245 | 3,077 | 1,627 |
+| point lookup (`l_orderkey = 4242`) | 11,951 | 81 | 8,811 | 388 |
+| `SELECT * ... LIMIT 100` | 189 | 108 | 443 | 5 |
 
 - **Parquet through pg_duckdb is the fastest file format** for anything
   that scans: columnar, compressed, read by DuckDB's parallel engine.
-- **SAS through sas_fdw is linear**: a full scan costs a few seconds per
-  million rows, about what it costs to parse SAS row by row. `LIMIT 100`
+- **SAS through sas_fdw is linear**: a full scan costs one to two seconds
+  per million rows, about what it costs to parse SAS row by row. `LIMIT 100`
   and `count(*)` are quick, because sas_fdw parses in growing batches and
   reads the row count from the header. For heavy repeated querying,
   `CREATE TABLE ... AS SELECT` from the SAS table, or convert it to Parquet.
