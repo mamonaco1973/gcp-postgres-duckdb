@@ -20,7 +20,7 @@ sudo bash /opt/gcp-postgres-duckdb/01-postgres/bench/run_bench.sh
 sudo -u postgres psql -d lab
 # extension dev (any box with postgresql-server-dev-18):
 cd sas_fdw && ./build_readstat.sh && make && sudo make install && make installcheck
-python3 -I sas_fdw/test/compare_pandas.py /data/sas7bdat sas lab   # vs pandas
+python3 -I sas_fdw/test/compare_pandas.py /data/sas7bdat sas_foreign lab   # vs pandas
 ```
 
 The VM clones the public repo at boot: push before applying.
@@ -34,7 +34,7 @@ The VM clones the public repo at boot: push before applying.
 | `01-postgres/scripts/startup.sh.template` | stage 1: mirror fix, clone, run stage 2; exits if `/root/bootstrap.done` |
 | `01-postgres/scripts/setup_server.sh` | stage 2: packages, ReadStat + sas_fdw, pg_duckdb tarball (SHA-256 in `pg_duckdb.sha256`), /data, conf, bench files, DB, regression self-check, pgweb last |
 | `01-postgres/scripts/make_views.sh` | typed pg_duckdb views per CSV/Parquet file (shell, not SQL: see below) |
-| `01-postgres/sql/01-database.sql` | db `lab`, extensions, servers `sas_files` (/data/sas7bdat) and `sas_bench` (/data/bench), IMPORT |
+| `01-postgres/sql/01-database.sql` | db `lab`, extensions, servers `sas_files` (/data/sas7bdat) and `sas_bench` (/data/bench), IMPORT into `sas_foreign`, a view per table in `sas` (+ `bench.lineitem_sas`): pgweb's sidebar hides foreign tables |
 | `01-postgres/bench/` | `lineitem_to_sas.c` (ReadStat writer), `run_bench.sh` |
 | `01-postgres/data/` | samples + `NOTICE.md` files + `licenses/` |
 | `sas_fdw/` | `src/sas_fdw.c`, `sql/` + `expected/` (pg_regress), `test/compare_pandas.py`, `build_readstat.sh` |

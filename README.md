@@ -68,12 +68,13 @@ it. CSV and Parquet stay with pg_duckdb, which handles them well.
 
 ```
 SELECT ... FROM sas.iris
-  └─ foreign table sas.iris (columns typed from the SAS formats)
-       └─ sas_fdw ── ReadStat (C, linked in) ── /data/sas7bdat/iris.sas7bdat
+  └─ view sas.iris (SELECT * FROM sas_foreign.iris)
+       └─ foreign table sas_foreign.iris (columns typed from the SAS formats)
+            └─ sas_fdw ── ReadStat (C, linked in) ── /data/sas7bdat/iris.sas7bdat
 ```
 
 - **One table per file.** `IMPORT FOREIGN SCHEMA any FROM SERVER sas_files
-  INTO sas` lists the server's `directory` and creates a table per
+  INTO sas_foreign` lists the server's `directory` and creates a table per
   `*.sas7bdat`, named after the file (lowercased). `LIMIT TO (x, y)` and
   `EXCEPT` work on those names. A file that can't be read is skipped with a
   warning; the rest are imported.
@@ -127,8 +128,9 @@ false`, `duckdb.allowed_directories = '/data/'`), for superusers too.
    5. generates TPC-H `lineitem` at scale factor 1 (6,001,215 rows) with
       DuckDB, writes it to `/data/bench` as Parquet and CSV, and as SAS with
       `01-postgres/bench/lineitem_to_sas.c`;
-   6. creates database `lab`: both extensions, the SAS foreign tables, the
-      CSV/Parquet views, and `bench.lineitem_native`, a real copy of
+   6. creates database `lab`: both extensions, the SAS foreign tables (in
+      `sas_foreign`, each with a view in `sas` for pgweb), the CSV/Parquet
+      views, and `bench.lineitem_native`, a real copy of
       `lineitem` for comparison;
    7. runs `sas_fdw`'s regression test against the server (result in
       `/root/sas_fdw_test.result`);
@@ -210,7 +212,7 @@ Open the pgweb URL, sign in with the values above, and browse the `sas`,
    ORDER BY species;
    ```
 
-2. **SAS dates and durations arrive typed** (`\d sas.dates_null` in psql
+2. **SAS dates and durations arrive typed** (`\d sas_foreign.dates_null` in psql
    shows each column's SAS name and format as column options).
 
    ```sql
@@ -252,8 +254,12 @@ Open the pgweb URL, sign in with the values above, and browse the `sas`,
    (`gcloud compute scp`, then `sudo install -m 0644 ...`), then in pgweb:
 
    ```sql
-   IMPORT FOREIGN SCHEMA sas LIMIT TO (my_file) FROM SERVER sas_files INTO sas;
+   IMPORT FOREIGN SCHEMA sas LIMIT TO (my_file) FROM SERVER sas_files INTO sas_foreign;
+   CREATE VIEW sas.my_file AS SELECT * FROM sas_foreign.my_file;
    ```
+
+   The view is only for pgweb's sidebar, which lists views but not foreign
+   tables; `sas_foreign.my_file` can be queried directly too.
 
 ## Benchmark
 

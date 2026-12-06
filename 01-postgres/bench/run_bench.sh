@@ -5,7 +5,7 @@
 # Times four queries against the same 6,001,215-row TPC-H lineitem table in
 # four forms, and prints the median of RUNS runs (default 3) in ms:
 #
-#   bench.lineitem_sas      sas_fdw foreign table over lineitem.sas7bdat
+#   bench.lineitem_sas      view over sas_fdw foreign table sas_foreign.bench_lineitem
 #   bench.lineitem_parquet  pg_duckdb view over lineitem.parquet
 #   bench.lineitem_csv      pg_duckdb view over lineitem.csv
 #   bench.lineitem_native   a real PostgreSQL table (no index)

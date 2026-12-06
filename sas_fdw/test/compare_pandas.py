@@ -107,7 +107,7 @@ def same(pg, pd_val, typ):
 
 def main():
     data_dir = sys.argv[1]
-    schema = sys.argv[2] if len(sys.argv) > 2 else "sas"
+    schema = sys.argv[2] if len(sys.argv) > 2 else "sas_foreign"
     db = sys.argv[3] if len(sys.argv) > 3 else "lab"
     bad = 0
     skipped = 0

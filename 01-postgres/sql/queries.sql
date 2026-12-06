@@ -64,4 +64,5 @@ ORDER BY 1, 2;
 -- -----------------------------------------------------------------------------
 -- 7. Add your own SAS file: copy it into /data/sas7bdat on the VM, then
 -- -----------------------------------------------------------------------------
-IMPORT FOREIGN SCHEMA sas LIMIT TO (my_file) FROM SERVER sas_files INTO sas;
+IMPORT FOREIGN SCHEMA sas LIMIT TO (my_file) FROM SERVER sas_files INTO sas_foreign;
+CREATE VIEW sas.my_file AS SELECT * FROM sas_foreign.my_file;  -- for pgweb's sidebar
