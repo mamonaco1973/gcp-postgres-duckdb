@@ -2,7 +2,8 @@
 # ===============================================================================
 # FILE: apply.sh
 # ===============================================================================
-# Applies the PostgreSQL Cloud SQL infrastructure using Terraform.
+# Builds the lab with Terraform: one VM running PostgreSQL 18 with sas_fdw
+# and pg_duckdb, plus pgweb.
 #
 # This script:
 #   1) Validates the local environment and required tooling
@@ -31,10 +32,10 @@ set -euo pipefail
 
 
 # ===============================================================================
-# DEPLOY POSTGRESQL INFRASTRUCTURE
+# DEPLOY THE LAB
 # ===============================================================================
 # - Initializes Terraform providers and backend
-# - Applies the PostgreSQL Cloud SQL stack non-interactively
+# - Applies the stack non-interactively
 # ===============================================================================
 cd 01-postgres
 terraform init
@@ -45,7 +46,7 @@ cd ..
 # ===============================================================================
 # VALIDATE THE BUILD
 # ===============================================================================
-# - Confirms PostgreSQL and pgweb endpoints are reachable
+# - Waits for the VM setup to finish (pgweb reachable)
 # - Outputs final connection details
 # ===============================================================================
 echo ""

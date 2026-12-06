@@ -6,9 +6,8 @@ from inline SVG, so a `prefers-color-scheme` media query inside the document is
 silently dropped. The README pairs them with <picture>, which GitHub honours.
 
 A README diagram is studied, not narrated, so it is COMPLETE rather than
-minimal: the pgweb VM, what it downloads at boot, the Cloud SQL
-instance on its peered private IP, the private Cloud DNS record that
-names it, and the secret store are all on it.
+minimal: the VM and what it downloads at boot, pgweb, PostgreSQL with both
+extensions, the files each one reads, and the secret store are all on it.
 
 Run:  python3 make_diagram.py
 """
@@ -24,9 +23,9 @@ NW, NH = 420, 110                          # node width, height
 GUTTER = 140                               # between columns: room for a label
 MARGIN = 40
 COL = [MARGIN + i * (NW + GUTTER) for i in range(3)]
-ROW = [40 + i * 200 for i in range(3)]
+ROW = [40 + i * 200 for i in range(4)]
 W = MARGIN * 2 + NW * 3 + GUTTER * 2
-H = ROW[2] + NH + 40
+H = ROW[3] + NH + 40
 TITLE_PX, SUB_PX, EDGE_PX = 26, 17, 16
 
 THEMES = {
@@ -103,29 +102,32 @@ def gutter_y(r):
 # ------------------------------------------------------------------------------
 # Layout
 # ------------------------------------------------------------------------------
-# Three tiers top to bottom: the browser with the secret store and the
-# downloads the VM builds from, the pgweb VM, and the Cloud SQL instance with
-# the private Cloud DNS zone that names it.
+# Four tiers top to bottom: the browser with the secret store and the
+# downloads the VM builds from; the VM and its pgweb; PostgreSQL between its
+# two extensions; the files in /data that both extensions read.
 #
 # id: (x, y, colour key, icon, title, subtitle[, "dashed"])
 NODES.update({
     "dl":       (COL[0], ROW[0], "navy", "file", "GitHub",
-                 "Pagila scripts, pgweb 0.17.0"),
+                 "this repo, ReadStat, pg_duckdb, pgweb"),
     "client":   (COL[1], ROW[0], "navy", "globe", "Browser",
                  "from the internet"),
     "secrets":  (COL[2], ROW[0], "store", "key", "Secret Manager",
-                 "postgres-credentials"),
-    "vm":       (COL[1], ROW[1], "amber", "monitor", "pgweb-vm",
-                 "Ubuntu 26.04, e2-small, public IP"),
-    "dns":      (COL[0], ROW[2], "navy", "network", "Cloud DNS private zone",
-                 "postgres.internal.db-zone.local"),
-    "srv":      (COL[1], ROW[2], "purple", "database", "Cloud SQL for PostgreSQL",
-                 "PostgreSQL 18, db-f1-micro, private IP"),
+                 "duckdb-postgres-credentials"),
+    "vm":       (COL[1], ROW[1], "amber", "monitor", "duckdb-vm: pgweb",
+                 "Ubuntu 26.04, e2-standard-4, public IP"),
+    "sas":      (COL[0], ROW[2], "purple", "layers", "sas_fdw",
+                 "C FDW on ReadStat: foreign tables"),
+    "srv":      (COL[1], ROW[2], "purple", "database", "PostgreSQL 18",
+                 "database lab, localhost only"),
+    "duck":     (COL[2], ROW[2], "purple", "layers", "pg_duckdb",
+                 "DuckDB 2.0.1 in the server: views"),
+    "data":     (COL[1], ROW[3], "store", "file", "/data on the VM disk",
+                 "sas7bdat, csv, parquet, bench (6M rows)"),
 })
 
 dl, cli, sec = _r("dl"), _r("client"), _r("secrets")
-vm, dns, srv = _r("vm"), _r("dns"), _r("srv")
-SPLIT = 25                    # the two lines entering the VM's left side
+vm, sas, srv, duck, data = _r("vm"), _r("sas"), _r("srv"), _r("duck"), _r("data")
 
 # id: (path, colour key, label, label_x, label_y, anchor[, "dashed"])
 EDGES = {
@@ -133,15 +135,21 @@ EDGES = {
                  "password", gutter_x(1), sec[5] - 12, "middle"),
     "e_http":   (f"M{cli[4]},{cli[3]} V{vm[1] - 5}", "line",
                  "HTTP :80", cli[4] + 14, gutter_y(0) + 6, "start"),
-    "e_dl":     (f"M{dl[4]},{dl[3]} V{vm[5] - SPLIT} H{vm[0] - 5}", "navy",
-                 "download", gutter_x(0), vm[5] - SPLIT - 12, "middle"),
-    "e_dns":    (f"M{dns[4]},{dns[1]} V{vm[5] + SPLIT} H{vm[0] - 5}", "navy",
-                 "resolves", gutter_x(0), vm[5] + SPLIT + 24, "middle"),
-    "e_sql":    (f"M{vm[4]},{vm[3]} V{srv[1] - 5}", "purple",
+    "e_dl":     (f"M{dl[4]},{dl[3]} V{vm[5]} H{vm[0] - 5}", "navy",
+                 "clone, download", gutter_x(0), vm[5] - 12, "middle"),
+    "e_pg":     (f"M{vm[4]},{vm[3]} V{srv[1] - 5}", "purple",
                  "PostgreSQL :5432", vm[4] + 14, gutter_y(1) + 6, "start"),
+    "e_sas":    (f"M{srv[0]},{srv[5]} H{sas[2] + 5}", "purple",
+                 "foreign tables", gutter_x(0), srv[5] - 12, "middle"),
+    "e_duck":   (f"M{srv[2]},{srv[5]} H{duck[0] - 5}", "purple",
+                 "views", gutter_x(1), srv[5] - 12, "middle"),
+    "e_rs":     (f"M{sas[4]},{sas[3]} V{data[5]} H{data[0] - 5}", "store",
+                 "reads .sas7bdat", sas[4] + 14, gutter_y(2) + 6, "start"),
+    "e_rd":     (f"M{duck[4]},{duck[3]} V{data[5]} H{data[2] + 5}", "store",
+                 "reads .csv, .parquet", duck[4] - 14, gutter_y(2) + 6, "end"),
 }
 
-ALT = ("A browser reaches pgweb-vm, an Ubuntu 26.04 VM with a public IP, over HTTP. At boot the VM clones this repository for the Pagila scripts and downloads pgweb from GitHub, loads Pagila into Cloud SQL for PostgreSQL and serves pgweb, which connects on port 5432. The instance has no public IP: it is reached over VPC peering on a private address, and a private Cloud DNS zone gives that address a name. The password is in Secret Manager.")
+ALT = ("A browser reaches duckdb-vm, an Ubuntu 26.04 VM with a public IP, over HTTP on port 80, where pgweb runs. At boot the VM clones this repository and downloads ReadStat, pg_duckdb and pgweb from GitHub. pgweb connects to PostgreSQL 18 on the same VM (localhost, database lab). Two extensions load in PostgreSQL: sas_fdw, a C foreign-data wrapper built on ReadStat, presents each .sas7bdat file as a foreign table; pg_duckdb runs DuckDB inside the server and presents each CSV and Parquet file as a view. Both read the files in /data on the VM disk: the sample files and a 6-million-row TPC-H lineitem table generated at boot in SAS, Parquet and CSV form. The postgres password is in Secret Manager.")
 
 # ------------------------------------------------------------------------------
 # Rendering

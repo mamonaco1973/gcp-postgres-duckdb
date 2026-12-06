@@ -82,4 +82,5 @@ gcloud services enable cloudbuild.googleapis.com
 gcloud services enable iam.googleapis.com
 gcloud services enable sqladmin.googleapis.com
 gcloud services enable servicenetworking.googleapis.com
+gcloud services enable secretmanager.googleapis.com
 

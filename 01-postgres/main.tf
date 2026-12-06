@@ -4,7 +4,7 @@
 # Defines Terraform provider requirements and configures Google Cloud providers.
 #
 # This file:
-#   - Pins Google and Google Beta providers to compatible major versions
+#   - Pins the Google provider to a compatible major version
 #   - Configures providers using a service account credentials file
 #   - Parses credentials.json into reusable local values
 #
@@ -26,11 +26,6 @@ terraform {
       source  = "hashicorp/google"
       version = "~>5"
     }
-
-    google-beta = {
-      source  = "hashicorp/google-beta"
-      version = "~>4"
-    }
   }
 }
 
@@ -43,19 +38,6 @@ terraform {
 # - Project ID is derived from decoded credentials (avoids hardcoding)
 # ===============================================================================
 provider "google" {
-  project     = local.credentials.project_id
-  credentials = file("../credentials.json")
-}
-
-
-# ===============================================================================
-# GOOGLE BETA PROVIDER CONFIGURATION
-# ===============================================================================
-# - Enables access to beta / preview GCP APIs and fields
-# - Required for certain networking and service networking resources
-# - Uses the same project and credentials as the primary provider
-# ===============================================================================
-provider "google-beta" {
   project     = local.credentials.project_id
   credentials = file("../credentials.json")
 }

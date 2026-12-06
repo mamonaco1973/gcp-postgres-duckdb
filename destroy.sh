@@ -2,12 +2,11 @@
 # ===============================================================================
 # FILE: destroy.sh
 # ===============================================================================
-# Tears down the PostgreSQL Cloud SQL infrastructure.
+# Tears down the lab: the VM, its network, firewall rules and secret.
 #
 # This script:
 #   1) Validates the local environment and required tooling
-#   2) Deletes the Cloud SQL PostgreSQL instance via gcloud
-#   3) Destroys all remaining Terraform-managed infrastructure
+#   2) Destroys all Terraform-managed infrastructure
 #
 # FAST-FAIL BEHAVIOR:
 #   - Script exits immediately on any error
@@ -15,7 +14,8 @@
 #
 # WARNING:
 #   - This operation is destructive and irreversible
-#   - All database data will be permanently deleted
+#   - The VM and everything on it (database, generated benchmark files) is
+#     deleted
 # ===============================================================================
 
 # Enable strict shell behavior:
@@ -35,18 +35,9 @@ set -euo pipefail
 
 
 # ===============================================================================
-# DELETE CLOUD SQL POSTGRESQL INSTANCE
-# ===============================================================================
-# - Explicitly deletes the Cloud SQL instance first
-# - Avoids Terraform waiting on long-running managed-service deletion
-# ===============================================================================
-gcloud sql instances delete postgres-instance --quiet
-
-
-# ===============================================================================
 # DESTROY TERRAFORM MANAGED INFRASTRUCTURE
 # ===============================================================================
-# - Destroys networking, DNS, VM, and supporting resources
+# - Destroys the VM, networking, firewall rules and the secret
 # - Runs non-interactively for automation and repeatability
 # ===============================================================================
 cd 01-postgres

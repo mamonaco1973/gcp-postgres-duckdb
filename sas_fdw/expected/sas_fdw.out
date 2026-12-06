@@ -1,0 +1,507 @@
+-- =============================================================================
+-- sas_fdw regression test.  Reads the sample files in
+-- ../01-postgres/data/sas7bdat (relative to this extension's source).
+-- Absolute paths are masked so the expected output is machine independent.
+-- =============================================================================
+\getenv abs_srcdir PG_ABS_SRCDIR
+\set datadir :abs_srcdir '/../01-postgres/data/sas7bdat'
+SET timezone = 'UTC';
+SET datestyle = 'ISO, YMD';
+SET extra_float_digits = 0;
+SET intervalstyle = 'postgres';
+CREATE EXTENSION sas_fdw;
+-- EXPLAIN without machine-specific paths
+CREATE FUNCTION explain_masked(q text) RETURNS SETOF text LANGUAGE plpgsql AS $$
+DECLARE l text;
+BEGIN
+  FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+    RETURN NEXT regexp_replace(l, 'SAS File: .*/', 'SAS File: .../');
+  END LOOP;
+END $$;
+-- -----------------------------------------------------------------------------
+-- Options
+-- -----------------------------------------------------------------------------
+CREATE SERVER bad FOREIGN DATA WRAPPER sas_fdw;                         -- no directory
+ERROR:  a sas_fdw server requires the "directory" option
+CREATE SERVER bad FOREIGN DATA WRAPPER sas_fdw OPTIONS (directory 'rel/dir');
+ERROR:  directory must be an absolute path
+CREATE SERVER bad FOREIGN DATA WRAPPER sas_fdw OPTIONS (directory '/tmp', nope 'x');
+ERROR:  invalid option "nope"
+HINT:  Valid options in this context are: directory, blank_as_null, encoding
+CREATE SERVER sas_files FOREIGN DATA WRAPPER sas_fdw OPTIONS (directory :'datadir');
+CREATE FOREIGN TABLE bad (x int) SERVER sas_files;                      -- no filename
+ERROR:  a sas_fdw foreign table requires the "filename" option
+CREATE FOREIGN TABLE bad (x int) SERVER sas_files OPTIONS (filename '../etc/passwd');
+ERROR:  filename must be a file name inside the server's directory, without "/"
+CREATE FOREIGN TABLE bad (x int) SERVER sas_files OPTIONS (filename 'iris.sas7bdat', blank_as_null 'maybe');
+ERROR:  blank_as_null requires a Boolean value
+CREATE FOREIGN TABLE bad (x int OPTIONS (nope 'x')) SERVER sas_files OPTIONS (filename 'iris.sas7bdat');
+ERROR:  invalid option "nope"
+HINT:  Valid options in this context are: sas_name, sas_format, sas_label
+-- -----------------------------------------------------------------------------
+-- IMPORT FOREIGN SCHEMA: one table per file; bad files skipped with a warning
+-- -----------------------------------------------------------------------------
+CREATE SCHEMA sas;
+IMPORT FOREIGN SCHEMA ignored FROM SERVER sas_files INTO sas;
+WARNING:  skipping "corrupt.sas7bdat": Invalid file, or file has unsupported features
+WARNING:  skipping "zero_variables.sas7bdat": ReadStat: Error parsing page 0, bytes 74752-149503
+SELECT count(*) AS tables FROM information_schema.foreign_tables
+ WHERE foreign_table_schema = 'sas';
+ tables 
+--------
+     38
+(1 row)
+
+\d sas.iris
+                                              Foreign table "sas.iris"
+    Column    |       Type       | Collation | Nullable | Default |                   FDW options                   
+--------------+------------------+-----------+----------+---------+-------------------------------------------------
+ sepal_length | double precision |           |          |         | (sas_name 'Sepal_Length', sas_format 'BEST12.')
+ sepal_width  | double precision |           |          |         | (sas_name 'Sepal_Width', sas_format 'BEST12.')
+ petal_length | double precision |           |          |         | (sas_name 'Petal_Length', sas_format 'BEST12.')
+ petal_width  | double precision |           |          |         | (sas_name 'Petal_Width', sas_format 'BEST12.')
+ species      | text             |           |          |         | (sas_name 'Species', sas_format '$6.')
+Server: sas_files
+FDW options: (filename 'iris.sas7bdat')
+
+\d sas.max_sas_date
+                                                Foreign table "sas.max_sas_date"
+    Column     |            Type             | Collation | Nullable | Default |                   FDW options                    
+---------------+-----------------------------+-----------+----------+---------+--------------------------------------------------
+ text          | text                        |           |          |         | (sas_name 'text', sas_format '$CHAR6.')
+ dt_as_float   | double precision            |           |          |         | (sas_name 'dt_as_float', sas_format '16.3')
+ dt_as_dt      | timestamp without time zone |           |          |         | (sas_name 'dt_as_dt', sas_format 'DATETIME22.3')
+ date_as_float | double precision            |           |          |         | (sas_name 'date_as_float', sas_format '7.')
+ date_as_date  | date                        |           |          |         | (sas_name 'date_as_date', sas_format 'E8601DA.')
+Server: sas_files
+FDW options: (filename 'max_sas_date.sas7bdat')
+
+CREATE SCHEMA only_some;
+IMPORT FOREIGN SCHEMA x LIMIT TO (iris, dates_null, no_such_file)
+  FROM SERVER sas_files INTO only_some;
+SELECT foreign_table_name FROM information_schema.foreign_tables
+ WHERE foreign_table_schema = 'only_some' ORDER BY 1;
+ foreign_table_name 
+--------------------
+ dates_null
+ iris
+(2 rows)
+
+CREATE SCHEMA all_but;
+IMPORT FOREIGN SCHEMA x EXCEPT (iris, corrupt, zero_variables)
+  FROM SERVER sas_files INTO all_but;
+SELECT count(*) FROM information_schema.foreign_tables
+ WHERE foreign_table_schema = 'all_but';
+ count 
+-------
+    37
+(1 row)
+
+IMPORT FOREIGN SCHEMA x FROM SERVER sas_files INTO only_some OPTIONS (nope 'x');
+ERROR:  invalid IMPORT FOREIGN SCHEMA option "nope"
+-- -----------------------------------------------------------------------------
+-- Values
+-- -----------------------------------------------------------------------------
+SELECT * FROM sas.iris LIMIT 3;
+ sepal_length | sepal_width | petal_length | petal_width | species 
+--------------+-------------+--------------+-------------+---------
+          5.1 |         3.5 |          1.4 |         0.2 | setosa
+          4.9 |           3 |          1.4 |         0.2 | setosa
+          4.7 |         3.2 |          1.3 |         0.2 | setosa
+(3 rows)
+
+SELECT species, count(*), round(avg(sepal_length)::numeric, 3) AS avg_sepal
+  FROM sas.iris GROUP BY 1 ORDER BY 1;
+ species | count | avg_sepal 
+---------+-------+-----------
+ setosa  |    50 |     5.006
+ versic  |    50 |     5.936
+ virgin  |    50 |     6.588
+(3 rows)
+
+SELECT count(*) FROM sas.iris;                          -- reads one column only
+ count 
+-------
+   150
+(1 row)
+
+SELECT count(*) FROM sas.zero_rows;
+ count 
+-------
+     0
+(1 row)
+
+SELECT * FROM sas.zero_rows;
+ char_field | num_field 
+------------+-----------
+(0 rows)
+
+SELECT * FROM sas.dates_null;
+  datecol   |        datetimecol         
+------------+----------------------------
+ 9999-12-29 | 9999-12-29 23:59:59.998993
+            | 
+(2 rows)
+
+SELECT * FROM sas.max_sas_date;
+  text  |   dt_as_float    |          dt_as_dt          | date_as_float | date_as_date 
+--------+------------------+----------------------------+---------------+--------------
+ max    | 253717747199.999 | 9999-12-29 23:59:59.998993 |       2936547 | 9999-12-29
+ normal |   1880323199.999 | 2019-08-01 23:59:59.999    |         21762 | 2019-08-01
+(2 rows)
+
+SELECT date, date9, date11 FROM sas.date_format_date ORDER BY date LIMIT 4;
+    date    |   date9    |   date11   
+------------+------------+------------
+ 1582-01-01 | 1582-01-01 | 1582-01-01
+ 1582-12-31 | 1582-12-31 | 1582-12-31
+ 1959-12-31 | 1959-12-31 | 1959-12-31
+ 1960-01-01 | 1960-01-01 | 1960-01-01
+(4 rows)
+
+SELECT mmddyy, mmddyy10 FROM sas.date_format_mmddyy ORDER BY 1 LIMIT 3;
+   mmddyy   |  mmddyy10  
+------------+------------
+ 1582-01-01 | 1582-01-01
+ 1582-12-31 | 1582-12-31
+ 1959-12-31 | 1959-12-31
+(3 rows)
+
+SELECT pg_typeof(time) AS type, min(time), max(time)
+  FROM sas.date_format_time GROUP BY 1;                 -- durations past 24:00
+   type   |       min       |     max      
+----------+-----------------+--------------
+ interval | -999:59:59.9321 | 9876:54:32.1
+(1 row)
+
+SELECT * FROM sas.missing_test;                         -- . and .A-.Z are NULL
+ var1 | var2 | var3 | var4 | var5 | var6 | var7 | var8 | var9 
+------+------+------+------+------+------+------+------+------
+      |      |      |      |      |      |      |      |    1
+(1 row)
+
+SELECT x, x IS NULL AS is_null FROM sas."tagged-na";
+ x | is_null 
+---+---------
+ 1 | f
+ 2 | f
+ 3 | f
+ 4 | f
+ 5 | f
+   | t
+   | t
+   | t
+(8 rows)
+
+SELECT * FROM sas.charset_sjis LIMIT 2;
+ sepallength | sepalwidth | petallength | petalwidth |   species   
+-------------+------------+-------------+------------+-------------
+         5.1 |        3.5 |         1.4 |        0.2 | Iris-setosa
+         4.9 |          3 |         1.4 |        0.2 | Iris-setosa
+(2 rows)
+
+SELECT * FROM sas.charset_wcyr LIMIT 2;
+ sepallength | sepalwidth | petallength | petalwidth |   species   
+-------------+------------+-------------+------------+-------------
+         5.1 |        3.5 |         1.4 |        0.2 | Iris-setosa
+         4.9 |          3 |         1.4 |        0.2 | Iris-setosa
+(2 rows)
+
+SELECT id, category FROM sas.compression_type_0x02 ORDER BY id;
+ id |  category  
+----+------------
+  1 | CATEGORY_1
+  2 | CATEGORY_2
+  3 | CATEGORY_3
+  4 | CATEGORY_4
+  5 | CATEGORY_5
+(5 rows)
+
+SELECT count(*) FROM sas.compression_type_0x0d;
+ count 
+-------
+     4
+(1 row)
+
+-- -----------------------------------------------------------------------------
+-- Planning: exact row counts from the header, projection, EXPLAIN
+-- -----------------------------------------------------------------------------
+SELECT explain_masked('SELECT * FROM sas.iris WHERE species = ''setosa''');
+            explain_masked            
+--------------------------------------
+ Foreign Scan on iris
+   Filter: (species = 'setosa'::text)
+   SAS File: .../iris.sas7bdat
+(3 rows)
+
+CREATE FUNCTION plan_rows(q text) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE j json;
+BEGIN
+  EXECUTE 'EXPLAIN (FORMAT JSON) ' || q INTO j;
+  RETURN (j -> 0 -> 'Plan' ->> 'Plan Rows')::int;
+END $$;
+SELECT plan_rows('SELECT * FROM sas.iris') AS iris_rows,         -- 150 in the file
+       plan_rows('SELECT * FROM sas.test1') AS test1_rows,       -- 10
+       plan_rows('SELECT * FROM sas.zero_rows') AS zero_rows;    -- clamped to 1
+ iris_rows | test1_rows | zero_rows 
+-----------+------------+-----------
+       150 |         10 |         1
+(1 row)
+
+-- -----------------------------------------------------------------------------
+-- Joins and rescans
+-- -----------------------------------------------------------------------------
+SELECT a.species, count(*)
+  FROM sas.iris a JOIN only_some.iris b USING (sepal_length, sepal_width, petal_length, petal_width, species)
+ GROUP BY 1 ORDER BY 1;
+ species | count 
+---------+-------
+ setosa  |    50
+ versic  |    50
+ virgin  |    52
+(3 rows)
+
+SET enable_hashjoin = off;
+SET enable_mergejoin = off;
+SET enable_material = off;
+SELECT count(*) FROM sas.dates_null d, sas.iris i WHERE i.species = 'setosa';
+ count 
+-------
+   100
+(1 row)
+
+RESET enable_hashjoin;
+RESET enable_mergejoin;
+RESET enable_material;
+-- -----------------------------------------------------------------------------
+-- Manual tables: other column types, sas_name mapping, conversions
+-- -----------------------------------------------------------------------------
+CREATE FOREIGN TABLE typed (
+  len   numeric(4,1) OPTIONS (sas_name 'Sepal_Length'),
+  len10 int OPTIONS (sas_name 'Petal_Length'),
+  sp    varchar(10) OPTIONS (sas_name 'Species'),
+  short varchar(3)  OPTIONS (sas_name 'Species')
+) SERVER sas_files OPTIONS (filename 'iris.sas7bdat');
+SELECT len, sp FROM typed LIMIT 2;
+ len |   sp   
+-----+--------
+ 5.1 | setosa
+ 4.9 | setosa
+(2 rows)
+
+SELECT len10 FROM typed LIMIT 1;                         -- 1.4 is not an int
+ERROR:  column "len10", row 1: SAS value 1.4 is not a valid integer
+SELECT short FROM typed LIMIT 1;                         -- too long for varchar(3)
+ERROR:  column "short", row 1: value too long for type character varying(3)
+CREATE FOREIGN TABLE retyped_dates (
+  as_text  text        OPTIONS (sas_name 'datecol'),
+  as_ts    timestamptz OPTIONS (sas_name 'datecol'),
+  dt_date  date        OPTIONS (sas_name 'datetimecol'),
+  dt_text  text        OPTIONS (sas_name 'datetimecol'),
+  raw      float8      OPTIONS (sas_name 'datecol')
+) SERVER sas_files OPTIONS (filename 'dates_null.sas7bdat');
+SELECT * FROM retyped_dates;
+  as_text   |         as_ts          |  dt_date   |          dt_text           |   raw   
+------------+------------------------+------------+----------------------------+---------
+ 9999-12-29 | 9999-12-29 00:00:00+00 | 9999-12-29 | 9999-12-29 23:59:59.998993 | 2936547
+            |                        |            |                            |        
+(2 rows)
+
+CREATE FOREIGN TABLE as_time (t time OPTIONS (sas_name 'TIME'))
+  SERVER sas_files OPTIONS (filename 'date_format_time.sas7bdat');
+SELECT count(*) FROM as_time;                            -- only the row count
+ count 
+-------
+    93
+(1 row)
+
+SELECT * FROM as_time;                                   -- > 24:00 does not fit time
+ERROR:  column "t", row 52: SAS time 359280 seconds is outside 00:00-24:00; declare the column as interval to read durations
+CREATE FOREIGN TABLE missing_col (nope int)
+  SERVER sas_files OPTIONS (filename 'iris.sas7bdat');
+SELECT * FROM missing_col;
+ERROR:  column "nope" of foreign table "missing_col" has no SAS variable "nope" in file "iris.sas7bdat"
+SELECT count(*) FROM missing_col;                        -- not read: no error
+ count 
+-------
+   150
+(1 row)
+
+-- blank SAS strings: NULL by default, '' with blank_as_null 'false'
+CREATE FOREIGN TABLE blanks_kept (id float8, payload_to_update text)
+  SERVER sas_files OPTIONS (filename 'compression_type_0x02.sas7bdat', blank_as_null 'false');
+SELECT 'default' AS setting,
+       count(*) FILTER (WHERE payload_to_update IS NULL) AS nulls,
+       count(*) FILTER (WHERE payload_to_update = '') AS empty
+  FROM sas.compression_type_0x02
+UNION ALL
+SELECT 'blank_as_null false',
+       count(*) FILTER (WHERE payload_to_update IS NULL),
+       count(*) FILTER (WHERE payload_to_update = '')
+  FROM blanks_kept;
+       setting       | nulls | empty 
+---------------------+-------+-------
+ default             |     4 |     0
+ blank_as_null false |     0 |     4
+(2 rows)
+
+-- -----------------------------------------------------------------------------
+-- Errors reading files (messages contain paths: show the SQLSTATE only)
+-- -----------------------------------------------------------------------------
+CREATE FOREIGN TABLE no_file (x int)
+  SERVER sas_files OPTIONS (filename 'does_not_exist.sas7bdat');
+CREATE FOREIGN TABLE broken (x int)
+  SERVER sas_files OPTIONS (filename 'corrupt.sas7bdat');
+CREATE FUNCTION sqlstate_of(q text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN EXECUTE q; RETURN 'no error';
+EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE;
+END $$;
+SELECT sqlstate_of('SELECT * FROM no_file') AS missing_file,
+       sqlstate_of('SELECT * FROM broken') AS corrupt_file;
+ missing_file | corrupt_file 
+--------------+--------------
+ 58P01        | XX001
+(1 row)
+
+-- -----------------------------------------------------------------------------
+-- ANALYZE
+-- -----------------------------------------------------------------------------
+ANALYZE sas.iris;
+SELECT attname, n_distinct FROM pg_stats
+ WHERE schemaname = 'sas' AND tablename = 'iris' AND attname = 'species';
+ attname | n_distinct 
+---------+------------
+ species |          3
+(1 row)
+
+-- -----------------------------------------------------------------------------
+-- Privileges: setting paths needs pg_read_server_files; reading needs SELECT
+-- -----------------------------------------------------------------------------
+CREATE ROLE sas_fdw_reader;
+CREATE ROLE sas_fdw_owner;
+GRANT USAGE ON FOREIGN SERVER sas_files TO sas_fdw_owner;
+GRANT CREATE ON SCHEMA public TO sas_fdw_owner;
+CREATE SCHEMA owner_import AUTHORIZATION sas_fdw_owner;
+SET ROLE sas_fdw_owner;
+CREATE FOREIGN TABLE own_try (x int) SERVER sas_files OPTIONS (filename 'iris.sas7bdat');
+ERROR:  permission denied to set the directory or filename of a sas_fdw object
+DETAIL:  Only roles with privileges of the "pg_read_server_files" role may set them.
+IMPORT FOREIGN SCHEMA x LIMIT TO (iris) FROM SERVER sas_files INTO owner_import;
+ERROR:  permission denied to set the directory or filename of a sas_fdw object
+DETAIL:  Only roles with privileges of the "pg_read_server_files" role may set them.
+RESET ROLE;
+GRANT pg_read_server_files TO sas_fdw_owner;
+SET ROLE sas_fdw_owner;
+CREATE FOREIGN TABLE own_ok (species text OPTIONS (sas_name 'Species'))
+  SERVER sas_files OPTIONS (filename 'iris.sas7bdat');
+SELECT count(DISTINCT species) FROM own_ok;
+ count 
+-------
+     3
+(1 row)
+
+RESET ROLE;
+GRANT USAGE ON SCHEMA sas TO sas_fdw_reader;
+GRANT SELECT ON sas.iris TO sas_fdw_reader;
+SET ROLE sas_fdw_reader;
+SELECT count(*) FROM sas.iris;
+ count 
+-------
+   150
+(1 row)
+
+SELECT count(*) FROM sas.dates_null;                     -- not granted
+ERROR:  permission denied for foreign table dates_null
+RESET ROLE;
+-- -----------------------------------------------------------------------------
+-- Cleanup
+-- -----------------------------------------------------------------------------
+DROP OWNED BY sas_fdw_owner, sas_fdw_reader;
+DROP ROLE sas_fdw_owner, sas_fdw_reader;
+DROP EXTENSION sas_fdw CASCADE;
+NOTICE:  drop cascades to 85 other objects
+DETAIL:  drop cascades to server sas_files
+drop cascades to foreign table sas.charset_lat1
+drop cascades to foreign table sas.charset_sjis
+drop cascades to foreign table sas.charset_utf8
+drop cascades to foreign table sas.charset_wcyr
+drop cascades to foreign table sas.charset_wlt1
+drop cascades to foreign table sas.compression_type_0x02
+drop cascades to foreign table sas.compression_type_0x06
+drop cascades to foreign table sas.compression_type_0x09
+drop cascades to foreign table sas.compression_type_0x0d
+drop cascades to foreign table sas.date_format_date
+drop cascades to foreign table sas.date_format_datetime
+drop cascades to foreign table sas.date_format_e8601da
+drop cascades to foreign table sas.date_format_mmddyy
+drop cascades to foreign table sas.date_format_time
+drop cascades to foreign table sas.dates_null
+drop cascades to foreign table sas.iris
+drop cascades to foreign table sas.many_columns
+drop cascades to foreign table sas.max_sas_date
+drop cascades to foreign table sas.missing_test
+drop cascades to foreign table sas.sample
+drop cascades to foreign table sas."tagged-na"
+drop cascades to foreign table sas.test1
+drop cascades to foreign table sas.test10
+drop cascades to foreign table sas.test11
+drop cascades to foreign table sas.test12
+drop cascades to foreign table sas.test13
+drop cascades to foreign table sas.test14
+drop cascades to foreign table sas.test15
+drop cascades to foreign table sas.test16
+drop cascades to foreign table sas.test2
+drop cascades to foreign table sas.test3
+drop cascades to foreign table sas.test4
+drop cascades to foreign table sas.test5
+drop cascades to foreign table sas.test6
+drop cascades to foreign table sas.test7
+drop cascades to foreign table sas.test8
+drop cascades to foreign table sas.test9
+drop cascades to foreign table sas.zero_rows
+drop cascades to foreign table only_some.dates_null
+drop cascades to foreign table only_some.iris
+drop cascades to foreign table all_but.charset_lat1
+drop cascades to foreign table all_but.charset_sjis
+drop cascades to foreign table all_but.charset_utf8
+drop cascades to foreign table all_but.charset_wcyr
+drop cascades to foreign table all_but.charset_wlt1
+drop cascades to foreign table all_but.compression_type_0x02
+drop cascades to foreign table all_but.compression_type_0x06
+drop cascades to foreign table all_but.compression_type_0x09
+drop cascades to foreign table all_but.compression_type_0x0d
+drop cascades to foreign table all_but.date_format_date
+drop cascades to foreign table all_but.date_format_datetime
+drop cascades to foreign table all_but.date_format_e8601da
+drop cascades to foreign table all_but.date_format_mmddyy
+drop cascades to foreign table all_but.date_format_time
+drop cascades to foreign table all_but.dates_null
+drop cascades to foreign table all_but.many_columns
+drop cascades to foreign table all_but.max_sas_date
+drop cascades to foreign table all_but.missing_test
+drop cascades to foreign table all_but.sample
+drop cascades to foreign table all_but."tagged-na"
+drop cascades to foreign table all_but.test1
+drop cascades to foreign table all_but.test10
+drop cascades to foreign table all_but.test11
+drop cascades to foreign table all_but.test12
+drop cascades to foreign table all_but.test13
+drop cascades to foreign table all_but.test14
+drop cascades to foreign table all_but.test15
+drop cascades to foreign table all_but.test16
+drop cascades to foreign table all_but.test2
+drop cascades to foreign table all_but.test3
+drop cascades to foreign table all_but.test4
+drop cascades to foreign table all_but.test5
+drop cascades to foreign table all_but.test6
+drop cascades to foreign table all_but.test7
+drop cascades to foreign table all_but.test8
+drop cascades to foreign table all_but.test9
+drop cascades to foreign table all_but.zero_rows
+drop cascades to foreign table typed
+drop cascades to foreign table retyped_dates
+drop cascades to foreign table as_time
+drop cascades to foreign table missing_col
+drop cascades to foreign table blanks_kept
+drop cascades to foreign table no_file
+drop cascades to foreign table broken

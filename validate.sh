@@ -2,9 +2,10 @@
 # ===============================================================================
 # FILE: validate.sh
 # ===============================================================================
-# Waits for pgweb to become reachable, then prints everything needed to
-# connect: the pgweb URL, the settings for pgweb's sign-in form (host,
-# database, user, password, SSL mode) and the command to SSH to the VM.
+# Waits for pgweb to become reachable (it is installed last, so this means
+# the VM setup has finished), then prints everything needed to connect: the
+# pgweb URL, the settings for pgweb's sign-in form (host, database, user,
+# password, SSL mode) and the command to SSH to the VM.
 #
 # The password is read back from Secret Manager, which stays the source of
 # truth. If the lookup fails, the command to read it is printed instead.
@@ -20,12 +21,11 @@ set -euo pipefail
 # ===============================================================================
 # CONFIGURATION
 # ===============================================================================
-PGWEB_INSTANCE_NAME="pgweb-vm"
+PGWEB_INSTANCE_NAME="duckdb-vm"
 PGWEB_ZONE="us-central1-a"
-POSTGRES_DNS_NAME="postgres.internal.db-zone.local"
-SECRET_NAME="postgres-credentials"
+SECRET_NAME="duckdb-postgres-credentials"
 
-MAX_ATTEMPTS=30
+MAX_ATTEMPTS=40          # setup builds and generates data: ~10-15 min
 SLEEP_SECONDS=30
 
 
@@ -90,12 +90,12 @@ echo "========================================"
 echo ""
 printf "%-24s %s\n" "NOTE: pgweb URL:"   "${PGWEB_URL}"
 echo ""
-printf "%-24s %s\n" "NOTE: Host:"        "${POSTGRES_DNS_NAME}"
+printf "%-24s %s\n" "NOTE: Host:"        "localhost"
 printf "%-24s %s\n" "NOTE: Port:"        "5432"
-printf "%-24s %s\n" "NOTE: Database:"    "pagila"
+printf "%-24s %s\n" "NOTE: Database:"    "lab"
 printf "%-24s %s\n" "NOTE: Username:"    "${PG_USER}"
 printf "%-24s %s\n" "NOTE: Password:"    "${PG_PASSWORD}"
-printf "%-24s %s\n" "NOTE: SSL mode:"    "require"
+printf "%-24s %s\n" "NOTE: SSL mode:"    "disable"
 echo ""
 printf "%-24s %s\n" "NOTE: VM SSH:" \
   "gcloud compute ssh ${PGWEB_INSTANCE_NAME} --zone ${PGWEB_ZONE}"

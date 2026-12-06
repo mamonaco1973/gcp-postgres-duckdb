@@ -35,7 +35,7 @@ resource "random_password" "postgres" {
 # - Uses Google-managed replication for durability and availability
 # ===============================================================================
 resource "google_secret_manager_secret" "postgres_secret" {
-  secret_id = "postgres-credentials" # Logical identifier for the secret
+  secret_id = "duckdb-postgres-credentials" # Logical identifier for the secret
 
   replication {
     auto {} # Default Google-managed replication policy

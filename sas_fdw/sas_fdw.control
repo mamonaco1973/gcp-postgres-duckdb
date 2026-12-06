@@ -1,0 +1,5 @@
+# sas_fdw: SAS data files (.sas7bdat) as PostgreSQL foreign tables
+comment = 'foreign-data wrapper for SAS .sas7bdat files (ReadStat)'
+default_version = '1.0'
+module_pathname = '$libdir/sas_fdw'
+relocatable = true
